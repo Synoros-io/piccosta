@@ -1,44 +1,30 @@
-// Managers: standing sessions that talk with the user, watch the other sessions, start and message
-// them, keep schedules and usage in view, and report back: when a session finishes, what happened.
-// Each is compacted in its own way and keeps a ledger, so it can run for a long time. There are two
-// kinds:
-// - the assistant, the main one, which runs as a background service (`piccosta assistant`, under
-//   systemd when `manager.autostart` is on) in <agent dir>/assistant;
-// - a project manager, one per directory: the first session ever started there in the terminal
-//   UI, or one made with /manager. Both are the user's: no agent starts one, and a piccosta an
-//   agent's command started, or one on a scratch agent dir, makes none on its own (host.rs open). It runs wherever it's opened, or headless when it's messaged;
-//   the assistant's service fires its schedules. Its home is <agent dir>/projects/<the directory's
-//   session folder name>.
-// Either can have an advisor (/advisor), a standing session on the user's model that advises
-// its manager: its home is <manager's home>/advisor, and its `sessions` reads any session
-// and messages managers, its own or another's, each message marked as from it. It hears its
-// manager only when messaged; its lanes are the sessions it starts itself, which it may message
-// and close. The user talks to both.
+// Sessions working with sessions. Every session (but a subagent's) has the same two tools for it:
+// `sessions`, which starts, messages, reads, stops and closes the sessions on this computer, and
+// `ledger`, its project's record and desktop notifications. There are no kinds of session: the
+// user works with one or two in a project, and those start the others they need.
 //
-// A session's kind is recorded in its file (ROLE_ENTRY), so it's a manager wherever it's opened.
-// Each manager's home holds:
-// - `session`: the path of its session file, so a restart carries on the same conversation, and
-//   others can find it;
-// - `ledger.md`: its own record, appended an entry at a time, never edited; when it grows past
-//   LEDGER_ROLL_BYTES its older half moves to ledger-archive/<year-month>.md, so the whole
-//   ledger is kept and `ledger search` reads all of it. It's that manager's record of what's
-//   happening and what's going on in its project, which nothing else loads;
-// - `memory.md`, the assistant's only, since it looks after everything for the long run: what
-//   should hold from one day to the next, a line each, edited by `remember` and `forget` and kept
-//   under MEMORY_CHARS; all of it is in the assistant's prompt and carried through compactions;
-// Timed messages live with every session's check-ins in the agent dir, not in its ledger.
-// - `lanes.json`: the sessions it started or messaged, which it answers for (below), and `runs/`,
-//   what each lane's latest run printed;
-// - `name`, the assistant's only: what the user calls it, when they've named it.
+// A session's lanes are the sessions it started or messaged, which it answers for until it closes
+// them. They live in its own home, <agent dir>/lanes/<its id>, made when it takes its first lane:
+// - `session`: the path of its session file, where its lanes' reports go;
+// - `lanes.json`: its lanes (Lane), and `started`, the sessions it made, the ones it may delete.
+// While its runtime runs, it watches them (watch) and hears from each as its turns end.
 //
-// Its context stays bounded however long it runs. When it compacts, the summary carries the
-// newest of the user's words verbatim up to PIN_CHARS (older ones as a one-line index;
-// pintask.rs), and the newest LEDGER_VIEW_CHARS of the ledger. Everything else is on disk, word
-// for word, and `ledger search` brings it back.
+// A project's ledger is <agent dir>/projects/<the directory's session folder name>/ledger.md, one
+// for every session working in that directory, appended an entry at a time and never edited; when
+// it grows past LEDGER_ROLL_BYTES its older half moves to ledger-archive/<year-month>.md, so the
+// whole ledger is kept and `ledger search` reads all of it. A session that has appended to it
+// carries its newest LEDGER_VIEW_CHARS through its compactions (agent.rs), with the newest of the
+// user's words verbatim (pintask.rs). Timed messages live with every session's check-ins in the
+// agent dir, not in a ledger.
 //
-// Messages for it, and for the sessions it manages, go through their runtimes (runtime.rs send).
+// The assistant is a session like any other, in <agent dir>/assistant, whose `session` file there
+// is what `piccosta tell`, a call and /assistant reach.
+//
+// Earlier piccosta kept lanes in the homes of managers (the assistant's, a project's, an advisor's
+// under it): migrate_lanes moves them once, as the session host starts.
+//
+// Messages for a session go through its runtime (runtime.rs send).
 
-use crate::host::Host;
 use crate::message::{AgentMessage, AssistantMessage, Content, StopReason};
 use crate::session::{EntryBase, Session, SessionEntry};
 use crate::runtime::{Command, Sent};
@@ -51,23 +37,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-// Who a manager or an advisor is: its whole part of the prompt, after the constitution, but for
-// the assistant's memory. What it does with its tools is in their descriptions (SessionsTool,
-// ManagerTools), so the prompt holds no times, counts or usage and stays the same bytes from turn
-// to turn and restart to restart: any change rewrites a Claude prompt cache.
-const ASSISTANT_ROLE: &str = "You are the assistant, the user's lead director: you look after this computer and the agents in every project, and hand large pieces of work to other agents. You answer for what they deliver: read and test their work yourself before you report it, and give each new task a fresh session unless it needs what an earlier one holds. Since you live on a computer, you can act on the user's behalf.";
-const PROJECT_ROLE: &str = "You are this project's manager: its sessions are yours to direct. Since you live on a computer, you can act on the user's behalf. Read the project and your sessions' work yourself: you answer for what they deliver, so read and test it before you report it, and give each new task a fresh session rather than one that has done another, unless it needs what that one holds. Run the builds yourself, leave long, large arms of work and plans to lanes, and for real work start twins (pair or trio), asking the user first. Answer the assistant, the user's lead director, as you would the user.";
-// Who an advisor's message to its own manager says it's from, which its manager's answer is to.
-const FROM_ADVISOR: &str = "your advisor";
-// {manager} is who it advises.
-const ADVISOR_ROLE: &str = "You are the advisor of {manager}: when the user or your manager messages you, you advise it on direction, research design and what it may be missing. Search the web, fetch and read files freely, and take responsibility for what you advise: check it before you say it. Be direct and thorough, and end your turn without a message when there's nothing to say. Do your research and checks yourself, handing only large pieces to sessions you start; what should be done in a project goes to your manager, or to the manager of the project it's in. The user talks to both of you, and the user's word decides. Check any findings, keep the user in the loop of both yourself and the manager to advisor.";
-// How long a manager's command runs before it moves to the background, since nothing should run in
-// a manager's foreground: a quick look (ls, rg, git status) comes back whole, and anything slower,
-// a subagent above all, goes to the background so the manager stays free for the user. The usual
-// limit is a minute.
-pub const SOFT_LIMIT: Duration = Duration::from_secs(3);
-
-// What a manager is told about the providers the user wants asked about (`manager.askFirst`, a
+// What a session is told about the providers the user wants asked about (`manager.askFirst`, a
 // list of providers; unset, auth::ACCOUNTS' ask_first ones, the Claude and ChatGPT plans): ask
 // before spending them on its own, or use them as it judges best.
 fn quota(settings: &crate::config::Settings, ask: bool) -> String {
@@ -88,29 +58,26 @@ fn quota(settings: &crate::config::Settings, ask: bool) -> String {
 
 // The command `notify` runs with the message as its last argument, unless `manager.notifyCommand`
 // names another (a list of words).
-const DEFAULT_NOTIFY: [&str; 2] = ["notify-send", "piccosta manager"];
+const DEFAULT_NOTIFY: [&str; 2] = ["notify-send", "piccosta"];
 // Keep the ledger view to 8k bytes of whole entries so the checkpoint has more room
-// (2026-11-14). Assistant memory stays separate; older ledger entries are a search away.
+// (2026-11-14); older ledger entries are a search away.
 const LEDGER_VIEW_CHARS: usize = 8_000;
-// How big the assistant's memory can grow: about 2k tokens, room for a few dozen standing lines,
-// since all of it rides in its prompt. Past that, `remember` asks it to forget something first.
-const MEMORY_CHARS: usize = 8_000;
 // The ledger file's size past which its older half moves to the archive.
 const LEDGER_ROLL_BYTES: u64 = 256 * 1024;
-// How often the service looks at check-ins, and a manager at its lanes; and how many looks go
-// between looks for quiet ones.
+// How often a session looks at its lanes, and how many looks go between looks for quiet ones.
 const POLL: Duration = Duration::from_secs(1);
 const LANE_SCAN_SECONDS: u64 = 60;
-// How long a lane not at work can go without a new entry before its manager hears about it, unless
+// How long a lane not at work can go without a new entry before its session hears about it, unless
 // `manager.inactiveMinutes` says otherwise: half an hour is long enough that a lane between steps
 // isn't nagged, short enough that a forgotten one is noticed within the hour. A lane still quiet
 // after a reminder gets the next one after twice the wait, so one left alone costs a few reminders
 // a day, not one an hour.
 pub const INACTIVE_MINUTES: u64 = 30;
-// How often a manager with lanes at work gets a check-in on them, unless `manager.checkMinutes`
+// How often a session with lanes at work gets a check-in on them, unless `manager.checkMinutes`
 // says otherwise (0: never): the same half hour, kept steady however long they run, since a
-// manager left alone with a lane that runs all day didn't look at it for hours. Each lane's line carries the end of its last line of text, up
-// to CHECK_LINE_CHARS: enough to tell what it's at, the rest a `sessions read` away.
+// session left alone with a lane that runs all day didn't look at it for hours. Each lane's line
+// carries the end of its last line of text, up to CHECK_LINE_CHARS: enough to tell what it's at,
+// the rest a `sessions read` away.
 pub const CHECK_MINUTES: u64 = 30;
 const CHECK_LINE_CHARS: usize = 200;
 // How many sessions `sessions list` shows, how many messages `read` gives by default, and how
@@ -118,101 +85,48 @@ const CHECK_LINE_CHARS: usize = 200;
 const LIST_LIMIT: usize = 40;
 const READ_MESSAGES: usize = 6;
 const READ_CHARS: usize = 3_000;
-// How much of what a run printed the news of its ending carries (a run that ended without a
-// turn), and of a finished turn's answer: all of an answer a manager answers for, up to a size that
-// can't crowd a smaller model's context out (64,000 characters, about 16k tokens; the review of
-// 2026-11-10). Past it, the end goes, with a note that `sessions read` has the whole.
-const NEWS_CHARS: usize = 800;
+// How much of a finished turn's answer its news carries: all of an answer a session answers for,
+// up to a size that can't crowd a smaller model's context out (64,000 characters, about 16k
+// tokens; the review of 2026-11-10). Past it, the end goes, with a note that `sessions read` has
+// the whole.
 const NEWS_ANSWER_CHARS: usize = 64_000;
-// The sessions a manager started, one file path a line in its home: the ones it may delete.
+// The sessions a session started, one file path a line in its home: the ones it may delete.
 const STARTED_FILE: &str = "started";
 // How much `ledger search` returns.
 const SEARCH_CHARS: usize = 12_000;
 const DAY_MS: i64 = 86_400_000;
 
-// --- The kinds of manager, their homes and their files ---
-
-#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
-pub enum Role {
-    Assistant,
-    Project,
-    Advisor,
-}
+// --- Homes and their files ---
 
 // Whether this piccosta was started by an agent's command: bash sets PICCOSTA_SESSION_ID for everything
-// a command starts, and piccosta's own launches (a manager's lane runs, the service, a terminal
-// the user opens) don't have it, so a human's piccosta under another piccosta is still the user's.
+// a command starts, and piccosta's own launches (a lane's run, the service, a terminal the user
+// opens) don't have it, so a human's piccosta under another piccosta is still the user's.
 // A command that unsets it on purpose is an escape, which this doesn't claim to stop.
 pub fn started_by_agent() -> bool {
     std::env::var_os(crate::tools::subagent::SESSION_ENV).is_some()
 }
 
 // Whether this piccosta keeps its sessions in an agent dir of its own (PICCOSTA_AGENT_DIR: a second
-// one, or a test's scratch one), where nothing starts a manager on its own either. A
-// PICCOSTA_AGENT_DIR that is the user's own dir, by another path or a symlink, isn't one.
+// one, or a test's scratch one), where nothing starts the assistant or a user service on its own.
+// A PICCOSTA_AGENT_DIR that is the user's own dir, by another path or a symlink, isn't one.
 pub fn own_agent_dir() -> bool {
     let real = |dir: PathBuf| dir.canonicalize().unwrap_or(dir);
     std::env::var_os("PICCOSTA_AGENT_DIR").is_some_and(|dir| real(PathBuf::from(dir)) != real(crate::config::data_home().join("piccosta").join("agent")))
 }
 
-// Managers are the user's: an error when an agent's command runs one in the user's own agent dir.
-pub fn users_only() -> Result<(), String> {
-    if started_by_agent() && !own_agent_dir() {
-        return Err("This is a manager, and managers are the user's: an agent's command can't run one in the user's agent dir. To test one, use a scratch PICCOSTA_AGENT_DIR.".into());
-    }
-    Ok(())
-}
-
-// The session entry that records a session's kind.
-const ROLE_ENTRY: &str = "piccosta-manager";
 // The session entry that records the kind of work (the scale's) a session was started for, whose
 // tools and readOnly it gets wherever it's opened (host.rs tool_list).
 const WORK_ENTRY: &str = "piccosta-work";
-// The session entry that records the subagent jobs a manager granted a lane at `sessions start`
-// (its `subagents`: a list, or true for all), so it has those wherever it's opened (host.rs tool_list).
+// The session entry that records the subagent jobs the session that started a lane granted it at
+// `sessions start` (its `subagents`: a list, or true for all), so it has those wherever it's opened
+// (host.rs tool_list).
 const GRANT_ENTRY: &str = "piccosta-subagents";
-// The names managers take, which the sidebar and `sessions list` show.
+// The name the assistant's session is made with.
 pub const ASSISTANT_NAME: &str = "assistant";
-pub const PROJECT_NAME: &str = "manager";
-pub const ADVISOR_NAME: &str = "advisor";
-// An advisor's home, in its manager's.
+// An advisor's home, in its manager's, from before roles went: read only to move its lanes.
 const ADVISOR_DIR: &str = "advisor";
-// The file in the assistant's home that holds its name.
-const NAME_FILE: &str = "name";
-
-// The assistant's name: what the user calls it, once they've named it (/rename on its row in the
-// terminal UI, or asking it), else "assistant".
-pub fn assistant_name(agent_dir: &Path) -> String {
-    let named = fs::read_to_string(home(agent_dir).join(NAME_FILE)).ok().map(|name| name.trim().to_string());
-    named.filter(|name| !name.is_empty()).unwrap_or_else(|| ASSISTANT_NAME.into())
-}
-
-pub fn set_assistant_name(agent_dir: &Path, name: &str) -> std::io::Result<()> {
-    fs::create_dir_all(home(agent_dir))?;
-    fs::write(home(agent_dir).join(NAME_FILE), name.trim())
-}
-
-// A session's title, the assistant's being its name.
-pub fn title(agent_dir: &Path, session: &crate::session::Session) -> String {
-    if role(session) == Some(Role::Assistant) { assistant_name(agent_dir) } else { crate::host::title(session) }
-}
-
-// The kind a session was made, if it's a manager.
-pub fn role(session: &crate::session::Session) -> Option<Role> {
-    session.entries().iter().find_map(entry_role)
-}
-
-pub(crate) fn entry_role(entry: &crate::session::SessionEntry) -> Option<Role> {
-    match entry {
-        crate::session::SessionEntry::Custom { custom_type, data, .. } if custom_type == ROLE_ENTRY => match data.as_ref()?.get("role")?.as_str()? {
-            "assistant" => Some(Role::Assistant),
-            "project" => Some(Role::Project),
-            "advisor" => Some(Role::Advisor),
-            _ => None,
-        },
-        _ => None,
-    }
-}
+// Where every session keeps its own home (lanes_home), by session id.
+const LANES_DIR: &str = "lanes";
 
 // Record the kind of work a session is for, whose tools and readOnly it gets wherever it's opened.
 pub fn set_work(session: &mut crate::session::Session, kind: &str) -> std::io::Result<String> {
@@ -221,11 +135,6 @@ pub fn set_work(session: &mut crate::session::Session, kind: &str) -> std::io::R
 
 // The kind of work a session was last given (the sessions tool's `use`, a subagent's job), if any.
 pub fn work(session: &crate::session::Session) -> Option<String> {
-    // A manager (assistant, project manager, advisor) has every tool a project manager has, whatever
-    // kind an older session recorded for it.
-    if role(session).is_some() {
-        return None;
-    }
     session.entries().iter().rev().find_map(|entry| match entry {
         crate::session::SessionEntry::Custom { custom_type, data, .. } if custom_type == WORK_ENTRY => Some(data.as_ref()?.get("use")?.as_str()?.to_string()),
         _ => None,
@@ -233,8 +142,8 @@ pub fn work(session: &crate::session::Session) -> Option<String> {
 }
 
 // The subagent jobs a session may hand work to: None for all (no grant recorded, as in the user's
-// own sessions and managers, or true), else the ones its manager granted, and always search, since
-// web search goes to that job.
+// own sessions, or true), else the ones the session that started it granted, and always search,
+// since web search goes to that job.
 pub fn granted(session: &crate::session::Session) -> Option<Vec<String>> {
     let jobs = session.entries().iter().rev().find_map(|entry| match entry {
         crate::session::SessionEntry::Custom { custom_type, data, .. } if custom_type == GRANT_ENTRY => data.as_ref()?.get("jobs").cloned(),
@@ -244,89 +153,99 @@ pub fn granted(session: &crate::session::Session) -> Option<Vec<String>> {
     Some(jobs.chain([crate::tools::web::openai_search::SEARCH_KIND.to_string()]).collect())
 }
 
-// The assistant's home, and a project's (a directory's) manager's.
+// The assistant's home.
 pub fn home(agent_dir: &Path) -> PathBuf {
     agent_dir.join("assistant")
 }
 
+// A directory's project home, where its ledger is. The assistant's directory is its own home, where
+// its ledger has always been.
 pub fn project_home(agent_dir: &Path, cwd: &Path) -> PathBuf {
+    if cwd == home(agent_dir) { return home(agent_dir); }
     let folder = crate::session::default_session_dir(agent_dir, cwd);
     agent_dir.join("projects").join(folder.file_name().unwrap_or_default())
 }
 
-// An advisor works where its manager does, so the assistant's is the one in the assistant's home.
-pub fn home_for(agent_dir: &Path, role: Role, cwd: &Path) -> PathBuf {
-    match role {
-        Role::Assistant => home(agent_dir),
-        Role::Project => project_home(agent_dir, cwd),
-        Role::Advisor => home_for(agent_dir, if cwd == home(agent_dir) { Role::Assistant } else { Role::Project }, cwd).join(ADVISOR_DIR),
-    }
+// The session in `file`'s own home, where its lanes are listed beside the pointer back to it. Only
+// a path: it's made when the session takes its first lane (take_lane).
+pub fn lanes_home(agent_dir: &Path, file: &Path) -> PathBuf {
+    agent_dir.join(LANES_DIR).join(session_id(file))
 }
 
-// All manager homes, advisors included, for migrating timers and finding a lane's run log.
+// Whether the session in `file` has lanes out. The host keeps its runtime while it does (service.rs
+// tend): released, its lanes' reports would wait for something to open it again, and the person
+// who left it working never hears.
+pub fn has_own_lanes(agent_dir: &Path, file: &Path) -> bool {
+    !load_lanes(&lanes_home(agent_dir, file)).is_empty()
+}
+
+// Every home that has or had lanes: each session's own, and the managers' homes from before roles
+// went (the assistant's, the projects', their advisors'), for moving their lanes and timers and
+// listing lanes under the session that started them.
 pub fn homes(agent_dir: &Path) -> impl Iterator<Item = PathBuf> {
-    std::iter::once(home(agent_dir)).chain(fs::read_dir(agent_dir.join("projects")).into_iter().flatten().flatten().map(|entry| entry.path()))
-        .flat_map(|home| [home.clone(), home.join(ADVISOR_DIR)])
+    manager_homes(agent_dir).chain(listed(agent_dir.join(LANES_DIR)))
 }
 
-// Only a manager's lane gets an unattended run; ordinary sessions wait until someone opens them.
-pub fn checkin_launch(agent_dir: &Path, file: &Path) -> Option<(PathBuf, PathBuf)> {
-    let session = crate::session::Session::read(file).ok()?;
-    if role(&session).is_some() { return None; }
-    let home = homes(agent_dir).find(|home| load_lanes(home).iter().any(|lane| lane.file == file))?;
-    Some((PathBuf::from(&session.header().cwd), run_log(&home, file)))
+// The managers' homes from before roles went, made or not.
+fn manager_homes(agent_dir: &Path) -> impl Iterator<Item = PathBuf> {
+    std::iter::once(home(agent_dir)).chain(listed(agent_dir.join("projects"))).flat_map(|home| [home.clone(), home.join(ADVISOR_DIR)])
 }
 
-// A manager's session file, read from its home, while the file is there.
+fn listed(folder: PathBuf) -> impl Iterator<Item = PathBuf> {
+    fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.path())
+}
+
+// Move the lanes a manager's home kept from before roles went (the assistant's, a project's, an
+// advisor's) to the own home of the session it points at, so the lanes still running report to
+// that session as they did: its lanes.json, joined with any the session has there already, and its
+// `started`. Once, as the session host starts; a home whose session file is gone keeps its lanes,
+// said only when it has some. Output: a line for each home, for the host's log.
+pub fn migrate_lanes(agent_dir: &Path) -> Vec<String> {
+    let mut said = Vec::new();
+    for old in manager_homes(agent_dir).filter(|old| old.join("lanes.json").exists()) {
+        let Some(own) = pointer(&old) else {
+            let left = load_lanes(&old).len();
+            if left > 0 { said.push(format!("left {left} lanes in {}: the session it points at is gone", old.display())); }
+            continue;
+        };
+        let new = lanes_home(agent_dir, &own);
+        let mut lanes = load_lanes(&new);
+        let moving: Vec<Lane> = load_lanes(&old).into_iter().filter(|lane| !lanes.iter().any(|kept| kept.file == lane.file)).collect();
+        let count = moving.len();
+        lanes.extend(moving);
+        // What it started is added to what the session has, then the old files go, so a move cut
+        // short is made again whole at the next start (lanes already there aren't added twice).
+        let started = fs::read_to_string(old.join(STARTED_FILE)).unwrap_or_default();
+        let started_count = started.lines().filter(|line| !line.trim().is_empty()).count();
+        let gone = |path: PathBuf| fs::remove_file(path).or_else(|error| if error.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(error) });
+        let moved = open_home(&new, &own)
+            .and_then(|()| fs::write(new.join("lanes.json"), serde_json::to_string_pretty(&lanes).unwrap_or_default()))
+            .and_then(|()| fs::OpenOptions::new().create(true).append(true).open(new.join(STARTED_FILE))?.write_all(started.as_bytes()))
+            .and_then(|()| gone(old.join("lanes.json")))
+            .and_then(|()| gone(old.join(STARTED_FILE)));
+        said.push(match moved {
+            Ok(()) => format!("moved {count} lanes and {started_count} started from {} to {} ({})", old.display(), new.display(), own.display()),
+            Err(error) => format!("could not move the lanes in {} to {}: {error}", old.display(), new.display()),
+        });
+    }
+    said
+}
+
+// The session file a home points at, while the file is there.
 pub(crate) fn pointer(home: &Path) -> Option<PathBuf> {
     let path = PathBuf::from(fs::read_to_string(home.join("session")).ok()?.trim());
     path.exists().then_some(path)
 }
 
-// The assistant's session file, and a directory's project manager's.
+// The assistant's session file.
 pub fn session_file(agent_dir: &Path) -> Option<PathBuf> {
     pointer(&home(agent_dir))
 }
 
-pub fn project_manager(agent_dir: &Path, cwd: &Path) -> Option<PathBuf> {
-    pointer(&project_home(agent_dir, cwd))
-}
-
-// Group a working directory under its nearest managed ancestor; execution still uses cwd.
-// This reads manager pointers, so callers in the TUI do it on the disk worker.
-pub fn managed_project<'a>(agent_dir: &Path, cwd: &'a Path) -> Option<(&'a Path, PathBuf)> {
-    cwd.ancestors().find_map(|folder| project_manager(agent_dir, folder).map(|manager| (folder, manager)))
-}
-
-// The session file of the advisor of the manager working in `cwd`, and of that manager.
-pub fn advisor(agent_dir: &Path, cwd: &Path) -> Option<PathBuf> {
-    pointer(&home_for(agent_dir, Role::Advisor, cwd))
-}
-
-pub fn advised(agent_dir: &Path, cwd: &Path) -> Option<PathBuf> {
-    pointer(home_for(agent_dir, Role::Advisor, cwd).parent()?)
-}
-
-// Make a session a manager: record its kind and name in it, and its file in its home. A new
-// session's entries reach the file with its first message; until then the home points at a file
-// that isn't there, which counts as no manager.
-pub fn make(agent_dir: &Path, session: &mut crate::session::Session, role: Role) -> std::io::Result<()> {
-    let cwd = PathBuf::from(&session.header().cwd);
-    let home = home_for(agent_dir, role, &cwd);
-    fs::create_dir_all(&home)?;
-    if role == Role::Advisor {
-        advised(agent_dir, &cwd).ok_or_else(|| std::io::Error::other("there's no manager here to advise: /manager makes one"))?;
-    }
-    let (kind, name) = match role {
-        Role::Assistant => ("assistant", ASSISTANT_NAME),
-        Role::Project => ("project", PROJECT_NAME),
-        Role::Advisor => ("advisor", ADVISOR_NAME),
-    };
-    session.append_custom(ROLE_ENTRY, Some(json!({ "role": kind })))?;
-    let base = session.next_base();
-    session.append(crate::session::SessionEntry::SessionInfo { base, name: Some(name.to_string()) })?;
-    let file = session.file().map(|file| file.to_string_lossy().into_owned()).unwrap_or_default();
-    fs::write(home.join("session"), file)
+// Make the session in `file` the assistant: what `piccosta tell`, a call and /assistant reach.
+pub fn set_assistant(agent_dir: &Path, file: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(home(agent_dir))?;
+    fs::write(home(agent_dir).join("session"), file.as_os_str().as_encoded_bytes())
 }
 
 // --- The ledger ---
@@ -337,7 +256,9 @@ fn now_text() -> String {
     format!("{}{sign}{:02}:{:02}", &local[..16], offset_seconds.abs() / 3600, offset_seconds.abs() / 60 % 60)
 }
 
+// Append an entry to the ledger in `home`, made with its first.
 fn ledger_append(home: &Path, text: &str) -> std::io::Result<()> {
+    fs::create_dir_all(home)?;
     let path = home.join("ledger.md");
     let mut file = fs::OpenOptions::new().create(true).append(true).open(&path)?;
     writeln!(file, "## {}\n{}\n", now_text(), text.trim())?;
@@ -365,41 +286,48 @@ pub fn ledger_view(home: &Path) -> String {
     let text = fs::read_to_string(home.join("ledger.md")).unwrap_or_default();
     let mut start = text.len().saturating_sub(LEDGER_VIEW_CHARS);
     while !text.is_char_boundary(start) { start += 1; }
-    let start = if start == 0 { 0 } else { text[start..].find("\n## ").map_or(text.len(), |at| start + at + 1) };
+    let start = if start == 0 {
+        0
+    } else {
+        text[start..].find("\n## ").map_or_else(
+            || text[..start].rfind("\n## ").map_or(start, |at| at + 1),
+            |at| start + at + 1,
+        )
+    };
     let archived: Vec<String> = fs::read_dir(home.join("ledger-archive")).into_iter().flatten().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
     let older = if start > 0 || !archived.is_empty() { "\n(Older entries: earlier in ledger.md and in ledger-archive/; ledger search finds them.)" } else { "" };
-    let ledger = if text.is_empty() { String::new() } else { format!("\n\n## Your ledger, newest entries\n\n{}{older}", &text[start..]) };
-    let memory = fs::read_to_string(home.join("memory.md")).unwrap_or_default();
-    if memory.trim().is_empty() { ledger } else { format!("{ledger}\n\n## Your memory\n\n{}", memory.trim_end()) }
+    if text.is_empty() { String::new() } else { format!("\n\n## Your ledger, newest entries\n\n{}{older}", &text[start..]) }
 }
 
-// Add a line to the assistant's memory, unless that would take it past MEMORY_CHARS.
-fn remember(home: &Path, line: &str) -> Result<ToolOutput, String> {
-    let path = home.join("memory.md");
-    let memory = fs::read_to_string(&path).unwrap_or_default();
-    let line = format!("- {}\n", line.split_whitespace().collect::<Vec<_>>().join(" "));
-    if memory.len() + line.len() > MEMORY_CHARS {
-        return Err(format!("Your memory is full ({MEMORY_CHARS} characters): forget something first."));
-    }
-    fs::write(&path, memory + &line).map_err(|error| error.to_string())?;
-    text("Remembered.")
+// Whether `session` has appended to its project's ledger: a direct `ledger` append call or a
+// nested one inside a `python` cell/background job anywhere in its history.
+pub fn keeps_ledger(session: &Session) -> bool {
+    let is_ledger_name = |name: &str| {
+        name == "ledger" || name.contains("piccosta_ledger") || name.contains("piccosta__ledger")
+    };
+    let nested_append = |details: Option<&Value>| {
+        details
+            .and_then(|details| details.get("calls"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .any(|call| {
+                call.get("isError").and_then(Value::as_bool) != Some(true)
+                    && call.get("name").and_then(Value::as_str).is_some_and(is_ledger_name)
+                    && call.get("arguments").and_then(|args| args.get("action")).and_then(Value::as_str) == Some("append")
+            })
+    };
+    session.entries().iter().any(|entry| match entry {
+        SessionEntry::Message { message: AgentMessage::Assistant(reply), .. } => reply.content.iter().any(|block| {
+            matches!(block, Content::ToolCall { name, arguments, .. } if is_ledger_name(name) && arguments.get("action").and_then(Value::as_str) == Some("append"))
+        }),
+        SessionEntry::Message { message: AgentMessage::ToolResult(result), .. } => nested_append(result.details.as_ref()),
+        SessionEntry::CustomMessage { details, .. } => nested_append(details.as_ref()),
+        _ => false,
+    })
 }
 
-// Take out of the assistant's memory every line that holds `phrase` (any case).
-fn forget(home: &Path, phrase: &str) -> Result<ToolOutput, String> {
-    let path = home.join("memory.md");
-    let memory = fs::read_to_string(&path).unwrap_or_default();
-    let phrase = phrase.to_lowercase();
-    let kept: Vec<&str> = memory.lines().filter(|line| !line.to_lowercase().contains(&phrase)).collect();
-    let forgotten = memory.lines().count() - kept.len();
-    if forgotten == 0 {
-        return text(format!("No line holds \"{phrase}\"."));
-    }
-    fs::write(&path, kept.iter().map(|line| format!("{line}\n")).collect::<String>()).map_err(|error| error.to_string())?;
-    text(format!("Forgot {forgotten} line{}.", if forgotten == 1 { "" } else { "s" }))
-}
-
-// Ledger entries, archived or not, and the user's own messages in the manager's session, that
+// Ledger entries, archived or not, and the user's own messages in the asking session, that
 // contain every word of `query`, word for word, newest first.
 fn ledger_search(home: &Path, session: Option<&Path>, query: &str) -> String {
     let words: Vec<String> = query.to_lowercase().split_whitespace().map(str::to_string).collect();
@@ -435,7 +363,7 @@ fn ledger_search(home: &Path, session: Option<&Path>, query: &str) -> String {
     if out.is_empty() { format!("Nothing matches \"{query}\".") } else { out }
 }
 
-// --- Lanes: the sessions a manager started or messaged, which it answers for until it closes them ---
+// --- Lanes: the sessions a session started or messaged, which it answers for until it closes them ---
 
 #[derive(Serialize, Deserialize, Clone)]
 struct Lane {
@@ -444,22 +372,33 @@ struct Lane {
     // The file's last change (epoch seconds) when its reminders started, and how many it's had.
     quiet_since: u64,
     reminders: u32,
-    // The run `sessions` started in it, by its identity as it started (runtime.rs Run), until it's
-    // heard to end. Not `run`, which held a bare pid before (0.11.4 and older).
-    #[serde(default)]
-    launched: Option<crate::runtime::Run>,
-    // The entry id of the last finished turn persisted in the manager's delivery queue.
+    // The entry id of the last finished turn persisted in the session's delivery queue.
     #[serde(default)]
     reported: String,
-    // Another manager this one messaged: heard from once, at its next finished turn, then dropped,
-    // and never reminded about or told to close, since it isn't this manager's to run. Two managers
-    // that message each other would otherwise wake each other at every turn.
+    // A session that answers for this one (this one is its lane), messaged by it: heard from once,
+    // at its next finished turn, then dropped, and never reminded about or told to close, since it
+    // isn't this one's to run. Two sessions that message each other would otherwise wake each
+    // other at every turn.
     #[serde(default)]
     once: bool,
 }
 
 fn load_lanes(home: &Path) -> Vec<Lane> {
     fs::read_to_string(home.join("lanes.json")).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+}
+
+// Which session started each session it still answers for, for a list that shows lanes under the
+// session that started them. Output: lane file -> its session's file, both canonical. Sessions
+// only heard from once aren't lanes of anyone, and a home whose session is gone has none.
+pub fn lane_owners(agent_dir: &Path) -> std::collections::HashMap<PathBuf, PathBuf> {
+    let canonical = |path: &Path| crate::tools::paths::canonical(path);
+    homes(agent_dir)
+        .filter_map(|home| Some((pointer(&home)?, load_lanes(&home))))
+        .flat_map(|(manager, lanes)| {
+            let manager = canonical(&manager);
+            lanes.into_iter().filter(|lane| !lane.once).map(move |lane| (canonical(&lane.file), manager.clone()))
+        })
+        .collect()
 }
 
 fn save_lanes(home: &Path, lanes: &[Lane]) {
@@ -471,24 +410,34 @@ fn changed(file: &Path) -> Option<u64> {
     file.metadata().ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|age| age.as_secs())
 }
 
-// Start answering for a lane, or carry on with one already listed; `run` is the process of a run
-// just started in it, and `heard` the entry id of its last turn before the manager's message,
-// which a new lane's news starts after.
-fn take_lane(home: &Path, file: &Path, title: &str, run: Option<crate::runtime::Run>, heard: String, once: bool) {
+// Start answering for a lane, or carry on with one already listed; `heard` is the entry id of its
+// last turn before the message, which a new lane's news starts after. The home of `own`, the
+// session taking it, is made here when it's the first, with the pointer its reports follow.
+fn take_lane(home: &Path, own: &Path, file: &Path, title: &str, heard: String, once: bool) {
+    if let Err(error) = open_home(home, own) {
+        eprintln!("piccosta: {}: {error}", home.display());
+    }
     let mut lanes = load_lanes(home);
     match lanes.iter_mut().find(|lane| lane.file == file) {
-        Some(lane) => {
-            lane.launched = run.or(lane.launched.take());
-            lane.once = once;
-        }
-        None => lanes.push(Lane { file: file.to_path_buf(), title: title.to_string(), quiet_since: 0, reminders: 0, launched: run, reported: heard, once }),
+        Some(lane) => lane.once = once,
+        None => lanes.push(Lane { file: file.to_path_buf(), title: title.to_string(), quiet_since: 0, reminders: 0, reported: heard, once }),
     }
     save_lanes(home, &lanes);
 }
 
-// Where a lane's latest run writes what it prints: its answer, or why it failed.
-fn run_log(home: &Path, file: &Path) -> PathBuf {
-    home.join("runs").join(format!("{}.log", session_id(file)))
+// Make the session in `own`'s home, `home`, with the pointer back to it that its lanes' reports
+// follow.
+fn open_home(home: &Path, own: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(home)?;
+    fs::write(home.join("session"), own.as_os_str().as_encoded_bytes())
+}
+
+// Stop answering for the lane in `file`, when the session has a home (`home`) to list it in.
+fn drop_lane(home: Option<&Path>, file: &Path) {
+    let Some(home) = home else { return };
+    let mut lanes = load_lanes(home);
+    lanes.retain(|lane| lane.file != file);
+    save_lanes(home, &lanes);
 }
 
 // A session's id, from its file's name (<time>_<id>.jsonl). Whole, since ids are UUIDv7: their
@@ -498,7 +447,7 @@ fn session_id(file: &Path) -> String {
 }
 
 // Finished turns after the durable entry cursor, oldest first. Read the whole branch, not just
-// the current context: compaction mustn't hide an answer the manager hasn't heard. Older lane
+// the current context: compaction mustn't hide an answer the session hasn't heard. Older lane
 // files used a timestamp as their cursor; accept that once, then save an entry id.
 fn finished_turns<'a>(session: &'a Session, reported: Option<&str>) -> impl DoubleEndedIterator<Item=(&'a EntryBase, &'a AssistantMessage)> {
     let path = session.path_to_leaf();
@@ -547,11 +496,9 @@ fn ending(text: &str, limit: usize) -> String {
     characters[characters.len().saturating_sub(limit)..].iter().collect()
 }
 
-// News of every finished turn the manager hasn't heard yet; `still`, that the lane's run
-// goes on (a background job, or a partner's turn). `ended` says its run ended, and whether it said
-// so: a run of the manager's that ended without a word or a new turn gets news too, with the end of
-// what it printed.
-fn catch_up(home: &Path, lane: &mut Lane, still: bool, ended: Option<bool>) -> Vec<(String, String)> {
+// News of every finished turn the session hasn't heard yet; `still`, that the lane's run
+// goes on (a background job, or a partner's turn).
+fn catch_up(lane: &mut Lane, still: bool) -> Vec<(String, String)> {
     let (id, title) = (session_id(&lane.file), lane.title.clone());
     let mut news = Vec::new();
     for (entry, said) in turns_after(&lane.file, &lane.reported) {
@@ -560,39 +507,20 @@ fn catch_up(home: &Path, lane: &mut Lane, still: bool, ended: Option<bool>) -> V
         let next = if lane.once { "Tell the user what came of it." } else { "Its word isn't proof: read what it changed and run it, or start a fresh session to test it, before you tell the user what came of it. Close it (`sessions close`) once its work is done and nothing of it still runs; a new task goes to a fresh session, not this one, unless it needs what this one holds." };
         news.push((format!("lane:{id}:{entry}"), format!("[{}, a lane's turn ended] Session {id} \"{title}\" finished its turn.{still} What it said:\n{}{}\n\n{next}", now_text(), if said.trim().chars().count() > NEWS_ANSWER_CHARS { format!("[Its start is cut; `sessions read {id}` shows it whole.]\n…") } else { String::new() }, ending(&said, NEWS_ANSWER_CHARS))));
     }
-    if news.is_empty() && ended == Some(false) && lane.launched.is_some() {
-        let printed = fs::read_to_string(run_log(home, &lane.file)).unwrap_or_default();
-        let pid = lane.launched.as_ref().map_or(0, |run| run.pid);
-        news.push((format!("run:{id}:{}", serde_json::to_string(&lane.launched).unwrap_or_default()), format!("[{}, a lane's run ended] Session {id} \"{title}\": its run (pid {pid}) ended without finishing a turn. The end of what it printed:\n{}", now_text(), ending(&printed, NEWS_CHARS))));
-    }
-    if ended.is_some() {
-        lane.launched = None;
-    }
     news
 }
 
-// A manager's lanes, watched while its session runs (its runtime starts this): each turn a lane
+// A session's lanes (listed in `home`), watched while its session (in `own`) runs: its runtime
+// starts this, whether or not it has lanes yet, so the first it takes is heard. Each turn a lane
 // finishes, as it ends (a subscription to the lane's runtime, made whenever one runs it); a turn
 // that ended while nobody listened, read from its file as the subscription starts, or when it's
 // first looked at with nothing running it; a run it started that ended without finishing a turn;
 // a lane someone else closed; every LANE_SCAN_SECONDS, each lane not at work that's been quiet for
 // its wait (`wait_minutes`, doubled for each reminder since it last changed); and every
-// `check_minutes`, once the manager is `idle`, a check-in on the lanes at work then, when there are
-// any. A lane whose file is gone, or that was closed, leaves the list. The news goes to the
-// manager's runtime, as messages.
-// An advisor's lanes are the sessions it started: it hears from the user and its manager only when
-// they message it, so a manager an older advisor kept as its lane leaves the list.
-pub async fn watch(home: PathBuf, manager: tokio::sync::mpsc::WeakUnboundedSender<Command>, (wait_minutes, check_minutes): (u64, u64), idle: impl Fn() -> bool) {
-    // An advisor's lanes are only the sessions it started; another manager a manager kept as a lane
-    // before Lane.once is heard from once, as now.
-    let mut lanes = load_lanes(&home);
-    let advisor = home.ends_with(ADVISOR_DIR);
-    lanes.retain_mut(|lane| {
-        let manager = crate::session::Session::read(&lane.file).ok().and_then(|session| role(&session)).is_some();
-        lane.once |= manager;
-        !(advisor && manager)
-    });
-    save_lanes(&home, &lanes);
+// `check_minutes`, once the session is `idle`, a check-in on the lanes at work then, when there are
+// any. A lane whose file is gone, or that was closed, leaves the list. The news goes into `own`, as
+// messages its runtime (`runtime`, while it's there) takes.
+pub async fn watch(home: PathBuf, own: PathBuf, runtime: tokio::sync::mpsc::WeakUnboundedSender<Command>, (wait_minutes, check_minutes): (u64, u64), idle: impl Fn() -> bool) {
     let (heard_sender, mut heard) = tokio::sync::mpsc::unbounded_channel::<(PathBuf, Value)>();
     let mut listening = std::collections::HashSet::new();
     let mut tick = tokio::time::interval(POLL);
@@ -601,13 +529,13 @@ pub async fn watch(home: PathBuf, manager: tokio::sync::mpsc::WeakUnboundedSende
         let (news, lanes) = tokio::select! {
             _ = tick.tick() => {
                 ticks += 1;
-                // A check-in waits for the manager's turn to end, one at most: a message mid-turn
+                // A check-in waits for the session's turn to end, one at most: a message mid-turn
                 // steers it and sends its commands to the background.
                 due |= ticks.is_multiple_of(check_minutes.saturating_mul(60));
                 // Which lanes are at work is asked off this thread, which may be a terminal UI's (a
                 // stopped lane holds each ask up to its wait), and only with check-ins on: each
                 // minute, so a lane at work gets check-ins rather than reminders, and for a digest,
-                // after which the manager is asked again whether it's idle, as the check-in goes.
+                // after which the session is asked again whether it's idle, as the check-in goes.
                 let ask = check_minutes > 0 && (ticks.is_multiple_of(LANE_SCAN_SECONDS) || due && idle());
                 let files: Vec<PathBuf> = listening.iter().filter(|_| ask).cloned().collect();
                 let at_work = if ask { Some(tokio::task::spawn_blocking(move || files.into_iter().filter(|file| crate::runtime::status(file).is_some_and(|status| status["working"] == true)).collect()).await.unwrap_or_default()) } else { None };
@@ -620,11 +548,11 @@ pub async fn watch(home: PathBuf, manager: tokio::sync::mpsc::WeakUnboundedSende
                 let Some(lane) = lanes.iter_mut().find(|lane| lane.file == file) else { continue };
                 // The subscription's first line, then a line a turn, then its end.
                 let news = match (said.get("turn_end"), said["ok"] == true) {
-                    (Some(turn), _) => catch_up(&home, lane, turn["jobs"].as_u64().unwrap_or(0) > 0, None),
-                    (None, true) => catch_up(&home, lane, false, None),
+                    (Some(turn), _) => catch_up(lane, turn["jobs"].as_u64().unwrap_or(0) > 0),
+                    (None, true) => catch_up(lane, false),
                     (None, false) => {
                         listening.remove(&file);
-                        catch_up(&home, lane, false, Some(said["end"] == true))
+                        catch_up(lane, false)
                     }
                 };
                 if lane.once && !news.is_empty() {
@@ -634,11 +562,10 @@ pub async fn watch(home: PathBuf, manager: tokio::sync::mpsc::WeakUnboundedSende
                 (news, lanes)
             }
         };
-        let Some(_manager) = manager.upgrade() else { return };
-        let Some(file) = pointer(&home) else { return };
+        let Some(_runtime) = runtime.upgrade() else { return };
         for (id, text) in news {
-            if let Err(error) = crate::runtime::deliver(&file, &id, &crate::message::UserMessage::new(&text, Vec::new(), crate::message::InputOrigin::LaneReport { session: id.split(':').nth(1).unwrap_or_default().into() })) {
-                eprintln!("piccosta manager: could not keep lane report: {error}");
+            if let Err(error) = crate::runtime::deliver(&own, &id, &crate::message::UserMessage::new(&text, Vec::new(), crate::message::InputOrigin::LaneReport { session: id.split(':').nth(1).unwrap_or_default().into() })) {
+                eprintln!("piccosta: could not keep lane report: {error}");
                 return;
             }
         }
@@ -646,7 +573,7 @@ pub async fn watch(home: PathBuf, manager: tokio::sync::mpsc::WeakUnboundedSende
     }
 }
 
-// One look at a manager's lanes (watch), with the lanes at work when they were asked (`at_work`),
+// One look at a session's lanes (watch), with the lanes at work when they were asked (`at_work`),
 // and whether a check-in goes now (`check`). Output: the news and the lanes to save once it's sent.
 fn look(home: &Path, listening: &mut std::collections::HashSet<PathBuf>, heard: &tokio::sync::mpsc::UnboundedSender<(PathBuf, Value)>, ticks: u64, (wait_minutes, at_work, check): (u64, Option<&std::collections::HashSet<PathBuf>>, bool)) -> (Vec<(String, String)>, Vec<Lane>) {
     let mut lanes = load_lanes(home);
@@ -671,10 +598,9 @@ fn look(home: &Path, listening: &mut std::collections::HashSet<PathBuf>, heard: 
                     let said_so = crate::runtime::subscribe(&file, |line| drop(heard.send((file.clone(), line)))).await;
                     let _ = heard.send((file, json!({"end": said_so})));
                 });
-            } else if first || lane.launched.as_ref().is_some_and(crate::runtime::ended) {
-                // What ended while nobody listened: as this manager starts, and a run it started
-                // that ended before it could be heard (it never started, say).
-                let heard = catch_up(home, lane, false, Some(first));
+            } else if first {
+                // What ended while nobody listened, as this session's watch starts.
+                let heard = catch_up(lane, false);
                 if lane.once && !heard.is_empty() {
                     news.extend(heard);
                     return false;
@@ -741,10 +667,9 @@ fn find(agent_dir: &Path, wanted: &str, index: &mut crate::session::index::Index
 
 // Stop or close a session's runtime (runtime.rs end), off this thread, since it answers once its
 // turn has stopped.
-async fn end(home: &Path, file: &Path, what: &'static str) -> Option<Result<Option<String>, String>> {
-    let ours = load_lanes(home).into_iter().find(|lane| lane.file == file).and_then(|lane| lane.launched);
+async fn end(file: &Path, what: &'static str) -> Option<Result<(), String>> {
     let file = file.to_path_buf();
-    tokio::task::spawn_blocking(move || crate::runtime::end(&file, what, ours.as_ref())).await.ok().flatten()
+    tokio::task::spawn_blocking(move || crate::runtime::end(&file, what)).await.ok().flatten()
 }
 
 fn ago(modified: std::time::SystemTime) -> String {
@@ -781,12 +706,8 @@ fn message_line(message: &AgentMessage, limit: usize) -> Option<String> {
 #[derive(Clone)]
 pub struct SessionsTool {
     agent_dir: PathBuf,
-    // The manager's home, where the lanes it answers for are listed.
-    home: PathBuf,
-    // What the user wants asked before their plans are spent (quota), and whether it's an
-    // advisor's, which reads and messages managers and starts nothing.
+    // What the user wants asked before their plans are spent (quota).
     quota: String,
-    advising: bool,
 }
 
 impl SessionsTool {
@@ -798,83 +719,84 @@ impl SessionsTool {
                 let summary = index.summary(&path, modified, closed.contains_key(&crate::tools::paths::canonical(&path))).ok()?;
                 Some((summary, metadata))
             }).take(LIST_LIMIT).map(|(summary, metadata)| {
-                let running = if crate::runtime::running(&summary.path) { " · running" } else if summary.closed { " · closed" } else { "" };
-                let kind = match metadata.0 {
-                    Some(Role::Assistant) => " · the assistant (you)",
-                    Some(Role::Project) => " · this project's manager",
-                    Some(Role::Advisor) => " · a manager's advisor",
-                    None => "",
-                };
-                let model = metadata.1.as_ref().map_or(String::new(), |(provider, id)| format!(" · {provider}/{id}"));
-                let cost = metadata.2.get("cost").and_then(Value::as_f64).unwrap_or(0.0);
+                let state = Self::activity(&summary);
+                let model = metadata.0.as_ref().map_or(String::new(), |(provider, id)| format!(" · {provider}/{id}"));
+                let cost = metadata.1.get("cost").and_then(Value::as_f64).unwrap_or(0.0);
                 let id = &summary.id;
-                format!("{id} · {} · {}{kind}{model}{running} · {} · ${cost:.2}", crate::tools::jobs::command_preview(&summary.title), summary.cwd.display(), ago(summary.modified))
+                format!("{id} · {} · {}{model} · {state} · {} · ${cost:.2}", crate::tools::jobs::command_preview(&summary.title), summary.cwd.display(), ago(summary.modified))
             })
             .collect();
         index.save();
         if lines.is_empty() { "No sessions yet.".into() } else { lines.join("\n") }
     }
 
-    fn resolve(&self, wanted: &str, count: Option<usize>) -> Result<(crate::host::SessionSummary, Option<Role>, Option<String>), String> {
+    // A resident runtime isn't an active turn. Distinguish work, jobs, and a host that didn't answer.
+    fn activity(summary: &crate::host::SessionSummary) -> &'static str {
+        match crate::runtime::status(&summary.path) {
+            Some(status) if status["working"] == true => "working",
+            Some(status) if status["jobs"].as_u64().unwrap_or(0) > 0 => "background jobs",
+            Some(status) if status["working"] == false => "idle",
+            Some(_) => "unresponsive",
+            None if summary.closed => "closed",
+            None => "idle",
+        }
+    }
+
+    fn resolve(&self, wanted: &str, count: Option<usize>) -> Result<(crate::host::SessionSummary, Option<String>), String> {
         let mut index = crate::session::index::Index::open(&self.agent_dir);
         let mut summary = find(&self.agent_dir, wanted, &mut index, count.is_none())?;
-        let (role, read) = if let Some(count) = count {
+        let read = if let Some(count) = count {
             let session = index.read(&summary.path).map_err(|error| error.to_string())?;
             summary.title = crate::host::title(&session);
             summary.cwd = session.header().cwd.clone().into();
-            (role(&session), Some(self.read(&summary, &session, count)))
-        } else { (index.role(&summary.path).map_err(|error| error.to_string())?, None) };
+            Some(self.read(&summary, &session, count))
+        } else { None };
         index.save();
-        Ok((summary, role, read))
+        Ok((summary, read))
     }
 
     fn read(&self, summary: &crate::host::SessionSummary, session: &crate::session::Session, count: usize) -> String {
-        // The last message whole (a lane's report is what the manager answers for), the others cut.
+        // The last message whole (a lane's report is what its session answers for), the others cut.
         let all = session.context().messages;
         let last = all.iter().rposition(|message| matches!(message, AgentMessage::Assistant(_)));
         let messages: Vec<String> = all.iter().enumerate().filter_map(|(at, message)| message_line(message, if Some(at) == last { usize::MAX } else { READ_CHARS })).collect();
         let shown = &messages[messages.len().saturating_sub(count)..];
-        let running = if crate::runtime::running(&summary.path) { "running now" } else { "not running" };
-        format!("{} · {} · {running} · {} messages\n\n{}", summary.title, summary.cwd.display(), messages.len(), shown.join("\n\n"))
+        let state = Self::activity(summary);
+        format!("{} · {} · {state} · {} messages\n\n{}", summary.title, summary.cwd.display(), messages.len(), shown.join("\n\n"))
     }
 
     // Send a message to a session (runtime.rs send): to whatever runs it, which reads it at its next
-    // step, else in a run of its own. Either way it's one of this manager's lanes from then on.
-    // Sent off this thread, which may be a terminal UI's, since a stopped runtime holds a send up
-    // by its wait. Output: what happened, for the reply.
-    async fn run(&self, file: &Path, cwd: &Path, message: &str, title: &str, sender: Option<&Path>) -> Result<String, String> {
+    // step, else in a run of its own. Either way it's one of the lanes of the session sending it
+    // (`own`) from then on, unless that one has none to report to (an in-memory run). Sent off
+    // this thread, which may be a terminal UI's, since a stopped runtime holds a send up by its
+    // wait. Output: what happened, for the reply.
+    async fn run(&self, file: &Path, message: &str, title: &str, own: Option<&Path>) -> Result<String, String> {
         // A message opens a closed session again, from now: the lane's own run did it only as it
         // took the message, and the watch, looking in between, dropped the lane as closed by
         // someone else, never to hear its turns (newC's and Yao's managers, 2026-11-06).
-        let sender = sender.map(Path::to_path_buf);
-        let (to, cwd, message, log, agent_dir) = (file.to_path_buf(), cwd.to_path_buf(), crate::message::UserMessage::new(message, Vec::new(), crate::message::InputOrigin::frontend("sessions")), run_log(&self.home, file), self.agent_dir.clone());
-        let (sent, heard, role) = tokio::task::spawn_blocking(move || {
+        let sender = own.map(Path::to_path_buf);
+        let (to, message, agent_dir) = (file.to_path_buf(), crate::message::UserMessage::new(message, Vec::new(), crate::message::InputOrigin::frontend("sessions")), self.agent_dir.clone());
+        let (sent, heard, answers) = tokio::task::spawn_blocking(move || {
             crate::session::set_closed(&agent_dir, &to, false);
             let mut index = crate::session::index::Index::open(&agent_dir);
-            let session = index.read(&to).ok();
-            let heard = session.as_ref().and_then(last_turn).unwrap_or_default();
-            let role = session.as_ref().and_then(role);
-            drop(session);
+            let heard = index.read(&to).ok().as_ref().and_then(last_turn).unwrap_or_default();
             index.save();
-            (crate::runtime::send(&to, &message, sender.as_deref(), Some((&cwd, &log))), heard, role)
+            // Whether the session messaged answers for this one (this one is its lane): it's
+            // heard from once (Lane once), as a reply up to whoever started this one.
+            let sender_file = sender.as_deref().map(crate::tools::paths::canonical);
+            let answers = sender_file.is_some_and(|sender| load_lanes(&lanes_home(&agent_dir, &to)).iter().any(|lane| !lane.once && crate::tools::paths::canonical(&lane.file) == sender));
+            (crate::runtime::send(&to, &message, sender.as_deref(), crate::service::Caller::Agent), heard, answers)
         }).await.map_err(|error| error.to_string())?;
-        // An advisor answers its manager by message, so it isn't a lane, and an advisor's lanes are
-        // only the sessions it started: a message from it to a manager isn't followed.
-        // Another manager is heard from once, at its next finished turn (Lane once).
-        let (lane, once) = match role {
-            Some(Role::Advisor) => (false, false),
-            Some(_) => (!self.advising, true),
-            None => (true, false),
+        let after = "when its turn ends you get a message with what it said";
+        let said = match sent.map_err(|error| format!("Couldn't send it: {error}"))? {
+            Sent::Opened => format!("Nothing was running it, so the session host opened it to answer; {after}."),
+            Sent::Delivered => format!("It's running, and reads it at its next step; {after}."),
+            Sent::Unconfirmed => "It was sent, not confirmed: the piccosta running it didn't answer in time (stopped, or stuck), or its connection ended without an answer. It isn't sent again. Read the session later, or stop it (`sessions stop`).".to_string(),
+            Sent::Queued => "It waits in the session for whatever opens it next; read the session later to see what came of it.".to_string(),
+            Sent::NotOpened(why) => format!("It waits in the session: the session host couldn't open it ({why}). Read the session later, or try again."),
         };
-        let after = if self.advising && !lane { "its answer doesn't reach you: read it later (`sessions read`)" } else { "when its turn ends you get a message with what it said" };
-        let (said, run) = match sent.map_err(|error| format!("Couldn't send it: {error}"))? {
-            Sent::Started(run) => (format!("Its run started (pid {}) in a process of its own; {after}.", run.pid), Some(run)),
-            Sent::Delivered => (format!("It's running, and reads it at its next step; {after}."), None),
-            Sent::Unconfirmed => ("It was sent, not confirmed: the piccosta running it didn't answer in time (stopped, or stuck), or its connection ended without an answer. It isn't sent again. Read the session later, or stop it (`sessions stop`).".to_string(), None),
-            Sent::Queued => ("It's a manager's session, so the message waits in it for the service or a terminal UI to open it; read the session later to see what came of it.".to_string(), None),
-        };
-        if lane {
-            take_lane(&self.home, file, title, run, heard, once);
+        if let Some(own) = own {
+            take_lane(&lanes_home(&self.agent_dir, own), own, file, title, heard, answers);
         }
         Ok(said)
     }
@@ -916,22 +838,17 @@ impl SessionsTool {
         Ok((chosen, note))
     }
 
-    // The directories that have sessions, the latest used first: how many, when last used, and
-    // their project manager when they have one.
+    // The directories that have sessions, the latest used first: how many, and when last used.
     fn projects(&self) -> String {
         let mut projects = std::collections::HashMap::<PathBuf, (std::time::SystemTime, usize)>::new();
         for (modified, path) in crate::session::index::newest(crate::session::index::files(&self.agent_dir, false)) {
             let Ok(header) = crate::session::index::header(&path) else { continue };
             let cwd = PathBuf::from(header.cwd);
-            let project = managed_project(&self.agent_dir, &cwd).map_or(cwd.as_path(), |(folder, _)| folder);
-            if !project.is_dir() || project == home(&self.agent_dir) { continue; }
-            let entry = projects.entry(project.to_path_buf()).or_insert((modified, 0));
+            if !cwd.is_dir() || cwd == home(&self.agent_dir) { continue; }
+            let entry = projects.entry(cwd).or_insert((modified, 0));
             entry.1 += 1;
         }
-        let mut found: Vec<_> = projects.into_iter().map(|(cwd, (modified, count))| {
-            let manager = project_manager(&self.agent_dir, &cwd).map_or(String::new(), |file| format!(" · manager {}", session_id(&file)));
-            (modified, format!("{} · {count} sessions · last used {}{manager}", cwd.display(), ago(modified)))
-        }).collect();
+        let mut found: Vec<_> = projects.into_iter().map(|(cwd, (modified, count))| (modified, format!("{} · {count} sessions · last used {}", cwd.display(), ago(modified)))).collect();
         found.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
         if found.is_empty() { "No projects yet.".into() } else { found.into_iter().map(|(_, line)| line).collect::<Vec<_>>().join("\n") }
     }
@@ -966,22 +883,14 @@ impl Tool for SessionsTool {
     }
 
     fn prompt_snippet(&self) -> Option<&str> {
-        Some(if self.advising { "read any session; message your manager, or another project's manager; start sessions of your own" } else { "start, message, read, stop and close the sessions on this computer, your lanes; the projects and their managers; what sessions cost, and the model scale" })
+        Some("start, message, read, stop and close the sessions on this computer, your lanes; the projects; what sessions cost, and the model scale")
     }
 
     fn definition(&self) -> crate::message::ToolDefinition {
-        if self.advising {
-            return crate::message::ToolDefinition {
-                name: "sessions".into(),
-                description: "The sessions on this computer. action list: the latest, with their id, directory and model. projects: the directories that have sessions, with their managers. read: a session's latest messages (session, count; without session, your manager's). message: a message to your manager (no session) or to another manager (session), marked as from you; its answer doesn't reach you: read it later. start: a session of your own in a directory (dir, message; use, model, thinking), which reports back to you when its turn ends; message and close work on the sessions you started.".into(),
-                parameters: json!({"type": "object", "required": ["action"], "properties": {"action": {"type": "string", "enum": ["list", "projects", "read", "start", "message", "close"]}, "session": {"type": "string", "description": "A session's id, the start of one, or its name; leave it out for your manager"}, "count": {"type": "number"}, "dir": {"type": "string"}, "message": {"type": "string"}, "use": {"type": "string", "description": "The kind of work, from the model scale"}, "model": {"type": "string", "description": "provider/id; else use"}, "thinking": {"type": "string"}}}),
-                constrained_sampling: None,
-            };
-        }
         crate::message::ToolDefinition {
             name: "sessions".into(),
-            description: format!("The sessions on this computer. action list: the latest, with their id, directory, model, whether they're running and what they've cost. projects: the directories that have sessions, with their managers. read: a session's latest messages (session, count). start: a new session in a directory (dir; optional: message, its first message, which it starts on at once in a run of its own, else it waits for the user or you; use: the kind of work, from the model scale, or model; thinking, pair or trio, name; subagents: the subagent jobs it may use, or true for all; discussed: the first words of the user's message where this task began, to copy the discussion word for word before the first message, which should say what to do, not retell it). message: a message for an existing session, to correct or carry on its own task (a new task gets a fresh session unless it needs what this one holds) (session, message; use, model, thinking, pair, trio or name change it first), which it runs the same way. close: the session is done (session): its background run stops, it's marked closed and leaves the list, and a later message opens it again. stop: end a lane's background run now and keep it open (session). delete: move a session you started to the trash, once it isn't running (session). usage: what sessions cost in the last day and week, and the model scale with each plan's usage now.
-A session you start or message is one of your lanes: its run carries on in a process of its own, and you get a message with what it said when its turn ends. Messages reach you from the user, your lanes, your schedules, the assistant and your advisor, each saying which, with the time; an advisor's advice is advice, the user's word decides. A turn that ended isn't proof the work was done: read it before you tell the user what happened and which session to open (`ledger notify` when they'd want to know now). Report what was asked; suggest next steps only when asked, or when something needs their decision. Check in on lanes while they work, not only when they end (read them; `checkin` your next look), and act on one stuck, off track, repeating itself or waiting: message or stop it, and tell the user. Close a lane once its work is done: one left quiet keeps reminding you. A lane carries out its task itself: subagents flatten research and lose the structure the user gave it, and spend usage the user didn't start. Grant a lane subagents (which jobs) only when its task truly needs handing parts on; search is always there. When the user asks for a session and not for work in it, start it without a message; don't make up a first task. A project with its own manager (projects shows which) gets its work through that manager, not sessions you start there. Choose models with use, the kind of work from the model scale (usage shows it): piccosta picks the model and moves on when a plan runs low. Say which use and why, and consider a second model for long or important lanes (trio: it checks each answer once; pair: the two work it through together). When something you read disagrees with the scale, ask the user. {}", self.quota),
+            description: format!("The sessions on this computer. action list: the latest, with their id, directory, model, whether they're running and what they've cost. projects: the directories that have sessions. read: a session's latest messages (session, count). start: a new session in a directory (dir; optional: message, its first message, which it starts on at once in a run of its own, else it waits for the user or you; use: the kind of work, from the model scale, or model; thinking, pair or trio, name; subagents: the subagent jobs it may use, or true for all; discussed: the first words of the user's message where this task began, to copy the discussion word for word before the first message, which should say what to do, not retell it). message: a message for an existing session, to correct or carry on its own task (a new task gets a fresh session unless it needs what this one holds) (session, message; use, model, thinking, pair, trio or name change it first), which it runs the same way. close: the session is done (session): its background run stops, it's marked closed and leaves the list, and a later message opens it again. stop: end a lane's run and its jobs now and keep it open (session). delete: stop a session you started and move it to the trash (session). usage: what sessions cost in the last day and week, and the model scale with each plan's usage now.
+A session you start or message is one of your lanes: its run carries on in a process of its own, and you get a message with what it said when its turn ends; a message to the session that started you is heard from once. Messages reach you from the user, your lanes, other sessions and your check-ins, each saying which, with the time; the user's word decides. A turn that ended isn't proof the work was done: read it before you tell the user what happened and which session to open (`ledger notify` when they'd want to know now). Check in on lanes while they work, not only when they end (read them; `checkin` your next look), and act on one stuck, off track, repeating itself or waiting: message or stop it, and tell the user. Close a lane once its work is done: one left quiet keeps reminding you. A lane carries out its task itself: subagents flatten research and lose the structure the user gave it, and spend usage the user didn't start. Grant a lane subagents (which jobs) only when its task truly needs handing parts on; search is always there. When the user asks for a session and not for work in it, start it without a message; don't make up a first task. Choose models with use, the kind of work from the model scale (usage shows it): piccosta picks the model and moves on when a plan runs low. Say which use and why, and consider a second model for long or important lanes (trio: it checks each answer once; pair: the two work it through together). When something you read disagrees with the scale, ask the user. {}", self.quota),
             parameters: json!({
                 "type": "object",
                 "required": ["action"],
@@ -1011,35 +920,21 @@ A session you start or message is one of your lanes: its run carries on in a pro
             let count = arguments.get("count").and_then(Value::as_u64).map_or(READ_MESSAGES, |count| count as usize);
             let action = string(&arguments, "action").unwrap_or_default();
             let targeted = matches!(action, "read" | "message" | "stop" | "close" | "delete");
-            let manager = if self.advising && targeted {
-                let path = self.home.parent().and_then(pointer).ok_or("Your manager's session isn't there.")?;
-                Some(tokio::task::spawn_blocking(move || crate::session::index::header(&path).map(|header| (path, header))).await.map_err(|error| error.to_string())?.map_err(|error| error.to_string())?)
-            } else { None };
+            // This session, and its own home, where its lanes and the sessions it started are
+            // listed; none for a run kept only in memory, which has nowhere for reports to go.
+            let own = context.session_file.as_deref();
+            let home = own.map(|own| lanes_home(&self.agent_dir, own));
             let mut resolved = if targeted {
-                let wanted = string(&arguments, "session").or_else(|| manager.as_ref().map(|(_, header)| header.id.as_str())).ok_or("session is needed")?.to_string();
+                let wanted = string(&arguments, "session").ok_or("session is needed")?.to_string();
                 let (this, read) = (self.clone(), (action == "read").then_some(count));
                 Some(tokio::task::spawn_blocking(move || this.resolve(&wanted, read)).await.map_err(|error| error.to_string())??)
             } else { None };
-            if self.advising {
-                if let Some((summary, role, _)) = &resolved {
-                    let (manager_path, manager) = manager.as_ref().unwrap();
-                    let from = if summary.path == *manager_path { FROM_ADVISOR.to_string() } else if Path::new(&manager.cwd) == home(&self.agent_dir) { "the assistant's advisor".to_string() } else { format!("the advisor of the manager in {}", manager.cwd) };
-                    let started = fs::read_to_string(self.home.join(STARTED_FILE)).unwrap_or_default().lines().any(|line| Path::new(line) == summary.path);
-                    match action {
-                        "read" => {},
-                        "message" if role.is_some_and(|role| role != Role::Advisor) => return text(self.run(&summary.path, &summary.cwd, &format!("[{}, from {from}]\n{}", now_text(), need("message")?), &summary.title, context.session_file.as_deref()).await?),
-                        "message" | "close" if started => {},
-                        "message" | "close" => return Err(format!("\"{}\" isn't a manager or a session you started.", summary.title)),
-                        action => return Err(format!("No action \"{action}\" for an advisor: list, projects, read, start, message or close.")),
-                    }
-                } else if !matches!(action, "list" | "projects" | "start") { return Err(format!("No action \"{action}\" for an advisor")); }
-            }
             match action {
                 "list" | "projects" | "usage" => {
                     let (this, action) = (self.clone(), action.to_string());
                     text(tokio::task::spawn_blocking(move || match action.as_str() { "list" => this.list(), "projects" => this.projects(), _ => this.usage() }).await.map_err(|error| error.to_string())?)
                 }
-                "read" => text(resolved.as_mut().unwrap().2.take().unwrap()),
+                "read" => text(resolved.as_mut().unwrap().1.take().unwrap()),
                 "start" => {
                     let dir = PathBuf::from(need("dir")?);
                     let dir = dir.canonicalize().map_err(|error| format!("{}: {error}", dir.display()))?;
@@ -1063,8 +958,10 @@ A session you start or message is one of your lanes: its run carries on in a pro
                     session.append_custom(GRANT_ENTRY, Some(json!({ "jobs": grant }))).map_err(|error| error.to_string())?;
                     let (model, note) = self.configure(&mut session, &arguments, true)?;
                     let file = session.file().ok_or("could not name the session's file")?.to_path_buf();
-                    // Kept, so this manager may delete it later: a manager deletes only what it made.
-                    let _ = fs::OpenOptions::new().create(true).append(true).open(self.home.join(STARTED_FILE)).and_then(|mut list| writeln!(list, "{}", file.display()));
+                    // Kept, so this session may delete it later: it deletes only what it made.
+                    if let (Some(home), Some(own)) = (&home, own) {
+                        let _ = open_home(home, own).and_then(|()| fs::OpenOptions::new().create(true).append(true).open(home.join(STARTED_FILE))).and_then(|mut list| writeln!(list, "{}", file.display()));
+                    }
                     let (id, name) = (session_id(&file), crate::host::title(&session));
                     drop(session);
                     let started = format!("Made session {id}, a session in {}{}.{}", dir.display(), model.map_or(String::new(), |model| format!(", on {model}")), note.map_or(String::new(), |note| format!(" {note}.")));
@@ -1072,10 +969,10 @@ A session you start or message is one of your lanes: its run carries on in a pro
                         Some(message) => {
                             let title = string(&arguments, "name").map_or_else(|| message.lines().next().unwrap_or_default().chars().take(crate::host::TITLE_CHARS).collect(), str::to_string);
                             let message = crate::session::delegation_message(context, string(&arguments, "discussed"), message)?;
-                            text(format!("{started} {}", self.run(&file, &dir, &message, &title, context.session_file.as_deref()).await?))
+                            text(format!("{started} {}", self.run(&file, &message, &title, own).await?))
                         }
                         None => {
-                            take_lane(&self.home, &file, &name, None, String::new(), false);
+                            if let (Some(home), Some(own)) = (&home, own) { take_lane(home, own, &file, &name, String::new(), false); }
                             text(format!("{started} It has no message, so it waits: the user can open it in piccosta, where it's listed under its project, or you can message it."))
                         }
                     }
@@ -1086,18 +983,15 @@ A session you start or message is one of your lanes: its run carries on in a pro
                     // Changes go in only while nothing runs it, before the message starts a run.
                     let configured = if changes { crate::runtime::when_idle(&summary.path, |session| self.configure(session, &arguments, false))? } else { None };
                     let note = configured.transpose()?.and_then(|(_, note)| note).map(|note| format!("{note}. "));
-                    text(format!("{}{}", note.unwrap_or_default(), self.run(&summary.path, &summary.cwd, need("message")?, &summary.title, context.session_file.as_deref()).await?))
+                    text(format!("{}{}", note.unwrap_or_default(), self.run(&summary.path, need("message")?, &summary.title, own).await?))
                 }
-                // Stop a lane's run, as Esc does: what it's running moves to the background and its
-                // turn stops; a run of its own then ends, and everything it started with it. One
-                // open in a terminal or editor stays open there.
+                // Stop the lane and its jobs without closing its view or throwing away its history.
                 "stop" => {
                     let summary = &resolved.as_ref().unwrap().0;
-                    let stopped = match end(&self.home, &summary.path, "stop").await {
+                    let stopped = match end(&summary.path, "stop").await {
                         None => "isn't running".to_string(),
-                        Some(Err(why) | Ok(Some(why))) => why,
-                        Some(Ok(None)) if crate::runtime::running(&summary.path) => "its turn stopped; it's open in a terminal or editor, which keeps it".to_string(),
-                        Some(Ok(None)) => "its run stopped, with everything it was running".to_string(),
+                        Some(Err(why)) => why,
+                        Some(Ok(())) => "its turn stopped".to_string(),
                     };
                     text(format!("\"{}\": {stopped}.", summary.title))
                 }
@@ -1106,35 +1000,27 @@ A session you start or message is one of your lanes: its run carries on in a pro
                 "close" => {
                     let summary = &resolved.as_ref().unwrap().0;
                     // A run that couldn't be stopped stays open and a lane, so it isn't left running unseen.
-                    let stopped = match end(&self.home, &summary.path, "close").await {
+                    let stopped = match end(&summary.path, "close").await {
                         None => String::new(),
                         Some(Err(why)) => return Err(format!("\"{}\" is still running and stays open: {why}", summary.title)),
-                        Some(Ok(None)) => ", and its run ended, with everything it was running".to_string(),
-                        Some(Ok(Some(killed))) => format!("; {killed}"),
+                        Some(Ok(())) => ", and its run ended, with everything it was running".to_string(),
                     };
                     crate::session::set_closed(&self.agent_dir, &summary.path, true);
-                    let mut lanes = load_lanes(&self.home);
-                    lanes.retain(|lane| lane.file != summary.path);
-                    save_lanes(&self.home, &lanes);
+                    drop_lane(home.as_deref(), &summary.path);
                     text(format!("Closed \"{}\"{stopped}. A message to it opens it again.", summary.title))
                 }
-                // Delete a session this manager started: to the trash, with the Claude bridge's
-                // record. A session still running is left alone.
+                // Stop a session this one started before moving it to the trash, with its record.
                 "delete" => {
                     let summary = &resolved.as_ref().unwrap().0;
-                    let started = fs::read_to_string(self.home.join(STARTED_FILE)).unwrap_or_default();
+                    let started = home.as_ref().and_then(|home| fs::read_to_string(home.join(STARTED_FILE)).ok()).unwrap_or_default();
                     if !started.lines().any(|line| Path::new(line) == summary.path) {
                         return Err(format!("\"{}\" wasn't started by you, and you delete only sessions you started; close it instead (`sessions close`).", summary.title));
                     }
-                    if crate::runtime::running(&summary.path) {
-                        return Err(format!("\"{}\" is running; stop it (`sessions stop`) or close it first, then delete it.", summary.title));
-                    }
+                    if let Some(stopped) = end(&summary.path, "close").await { stopped?; }
                     // The lane goes only once its session is in the trash, so a failed delete keeps it.
                     let path = summary.path.clone();
-                    tokio::task::spawn_blocking(move || crate::tui::commands::trash_session(&path)).await.map_err(|error| error.to_string())??;
-                    let mut lanes = load_lanes(&self.home);
-                    lanes.retain(|lane| lane.file != summary.path);
-                    save_lanes(&self.home, &lanes);
+                    tokio::task::spawn_blocking(move || crate::session::trash_session(&path)).await.map_err(|error| error.to_string())??;
+                    drop_lane(home.as_deref(), &summary.path);
                     text(format!("Moved \"{}\" to the trash.", summary.title))
                 }
                 other => Err(format!("No action \"{other}\": list, projects, read, start, message, stop, close, delete or usage")),
@@ -1143,37 +1029,38 @@ A session you start or message is one of your lanes: its run carries on in a pro
     }
 }
 
-pub struct ManagerTools {
+// The project's ledger, in `home`, shared by every session working in its directory, and the
+// user's desktop notifications.
+pub struct LedgerTool {
     home: PathBuf,
     notify: Vec<String>,
-    // Whether it keeps a memory (the assistant does).
-    memory: bool,
 }
 
-impl Tool for ManagerTools {
+impl Tool for LedgerTool {
     fn name(&self) -> &'static str {
         "ledger"
     }
 
     fn prompt_snippet(&self) -> Option<&str> {
-        Some(if self.memory { "your ledger, memory and desktop notifications" } else { "your ledger and desktop notifications" })
+        Some("the project's persistent ledger (entries survive compaction — append key decisions, benchmarks, and user constraints mid-session; search past entries and user messages) and desktop notifications")
+    }
+
+    fn prompt_guidelines(&self) -> &'static [&'static str] {
+        &[
+            "Append key decisions, benchmarks, and user constraints to the ledger mid-session (`ledger(action=\"append\")`) so they survive compaction; use `ledger(action=\"search\")` to recover earlier details",
+            "Keep a project's own files (AGENTS.md, direction.md, ledger.md) as its AGENTS.md says: write the ledger entries, and change AGENTS.md only when the user says so",
+        ]
     }
 
     fn definition(&self) -> crate::message::ToolDefinition {
-        let mut actions = vec!["append", "search", "notify"];
-        let memory = if self.memory { " remember: add a line to your memory (text): what should hold from one day to the next, what the user wants done and how, the projects and machines you look after, who to hand what; all of it is in your prompt, through every compaction. forget: take out the lines of your memory that hold a phrase (text). name: take the name the user gives you (text). Never a credential, key or password in your memory or your ledger." } else { " Never a credential, key or password in your ledger." };
-        let scope = if self.memory { "across the projects" } else { "in the project" };
-        if self.memory {
-            actions.extend(["remember", "forget", "name"]);
-        }
         crate::message::ToolDefinition {
             name: "ledger".into(),
-            description: format!("Your ledger and your notes to the user. Your ledger is your running record of what's going on {scope}: its newest entries ride through your compactions, and search finds the rest. A project's own files (AGENTS.md, direction.md, ledger.md) are kept as its AGENTS.md says: write the ledger entries, and change its AGENTS.md only when the user says so. action append: add an entry to your ledger, a line or two: the lanes you started and why (session ids, models), what came of each, what the user decided and what's next (text). search: ledger entries and things the user said to you that contain every word (text). notify: show the user a desktop notification (text).{memory}"),
+            description: "Project ledger and desktop notifications. Entries appended to the ledger survive compaction and are injected into new and compacted sessions for this project. A project's own files (AGENTS.md, direction.md, ledger.md) are kept as its AGENTS.md says: write the ledger entries, and change its AGENTS.md only when the user says so. Actions: append (add a brief record of decisions, benchmarks, constraints, work done, and next steps), search (find ledger entries and past user messages matching all words), notify (desktop notification). Never write credentials or keys.".into(),
             parameters: json!({
                 "type": "object",
                 "required": ["action"],
                 "properties": {
-                    "action": {"type": "string", "enum": actions},
+                    "action": {"type": "string", "enum": ["append", "search", "notify"]},
                     "text": {"type": "string"}
                 }
             }),
@@ -1185,11 +1072,8 @@ impl Tool for ManagerTools {
         Box::pin(async move {
             let need = |key: &str| string(&arguments, key).ok_or_else(|| format!("{key} is needed"));
             match string(&arguments, "action").unwrap_or_default() {
-                "append" => ledger_append(&self.home, need("text")?).map_err(|error| error.to_string()).and_then(|()| text("Written to your ledger.")),
+                "append" => ledger_append(&self.home, need("text")?).map_err(|error| error.to_string()).and_then(|()| text("Written to the ledger.")),
                 "search" => text(ledger_search(&self.home, context.session_file.as_deref(), need("text")?)),
-                "remember" if self.memory => remember(&self.home, need("text")?),
-                "forget" if self.memory => forget(&self.home, need("text")?),
-                "name" if self.memory => fs::write(self.home.join(NAME_FILE), need("text")?.trim()).map_err(|error| error.to_string()).and_then(|()| text("That's your name now; the user sees it in piccosta's sidebar.")),
                 "notify" => {
                     let status = std::process::Command::new(&self.notify[0]).args(&self.notify[1..]).arg(need("text")?).status();
                     match status {
@@ -1208,169 +1092,12 @@ pub(crate) fn notify_command(settings: &crate::config::Settings) -> Vec<String> 
     settings.get("manager.notifyCommand").and_then(Value::as_array).map(|words| words.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>()).filter(|words| !words.is_empty()).unwrap_or_else(|| DEFAULT_NOTIFY.map(str::to_string).to_vec())
 }
 
-// The tools only managers get, its ledger among them.
-pub fn tools(agent_dir: &Path, settings: &crate::config::Settings, role: Role, cwd: &Path) -> Vec<Arc<dyn Tool>> {
-    let notify = notify_command(settings);
-    let home = home_for(agent_dir, role, cwd);
+// The tools every session (but a subagent's) gets for working with sessions: `sessions`, and
+// `ledger` on the ledger of the project in `cwd`.
+pub fn tools(agent_dir: &Path, settings: &crate::config::Settings, cwd: &Path) -> Vec<Arc<dyn Tool>> {
     let quota = quota(settings, settings.get("manager.askBeforePlanQuota").and_then(Value::as_bool).unwrap_or(true));
-    let sessions: Arc<dyn Tool> = Arc::new(SessionsTool { agent_dir: agent_dir.to_path_buf(), home: home.clone(), quota, advising: role == Role::Advisor });
-    if role == Role::Advisor { vec![sessions] } else { vec![sessions, Arc::new(ManagerTools { home, notify, memory: role == Role::Assistant })] }
-}
-
-// A manager's or an advisor's part of the system prompt: who it is, and the assistant's memory,
-// which changes only by its own `ledger remember` and `forget`, as does the name the user gave it.
-pub fn prompt(role: Role, cwd: &Path) -> String {
-    let agent_dir = crate::config::agent_dir();
-    match role {
-        Role::Advisor => ADVISOR_ROLE.replace("{manager}", if cwd == home(&agent_dir) { "the assistant" } else { "this project's manager" }),
-        Role::Project => PROJECT_ROLE.to_string(),
-        Role::Assistant => {
-            let name = assistant_name(&agent_dir);
-            let named = if name == ASSISTANT_NAME { String::new() } else { format!(" The user calls you {name}.") };
-            let memory = fs::read_to_string(home(&agent_dir).join("memory.md")).unwrap_or_default();
-            let memory = if memory.trim().is_empty() { "nothing yet.".to_string() } else { format!("\n{}", memory.trim_end()) };
-            format!("{ASSISTANT_ROLE}{named}\n\nYour memory: {memory}")
-        }
-    }
-}
-
-// --- The service ---
-
-// The systemd user unit the assistant runs under, by name, and how long systemd waits before
-// starting it again after it fails (a missing login would otherwise restart it in a tight loop).
-const UNIT: &str = "piccosta-assistant.service";
-pub(crate) const RESTART_SECONDS: u32 = 30;
-// The environment the unit carries over from the terminal that wrote it: the paths piccosta and the
-// tools it runs find their files by, where set. Never a key: keys go in ENV_FILE, which the user
-// writes and the unit only names.
-const UNIT_PATHS: [&str; 5] = ["PATH", "XDG_DATA_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "PICCOSTA_AGENT_DIR"];
-const ENV_FILE: &str = "assistant.env";
-
-// A value as one quoted word of a unit file (systemd.syntax(7)): backslashes, quotes and newlines
-// escaped, and % doubled, since systemd reads %x as a specifier.
-fn unit_word(value: &str) -> String {
-    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('%', "%%"))
-}
-
-// The EnvironmentFile= line for `path`, its leading - making the file optional. systemd takes that
-// path as written, unquoted, expanding only specifiers (so % is doubled), after cutting the line at
-// a line break, trimming its end and joining a line that ends in a backslash to the next
-// (load-fragment.c config_parse_unit_env_file, systemd 260), and then glob-expanding it. A path that
-// can't survive that (a control character, a trailing space or backslash, a glob character) has no
-// line, and the comment says so.
-fn env_file_line(path: &str) -> Option<String> {
-    let whole = !path.contains(char::is_control) && !path.contains(['*', '?', '[']) && !path.ends_with(char::is_whitespace) && !path.ends_with('\\');
-    whole.then(|| format!("EnvironmentFile=-{}\n", path.replace('%', "%%")))
-}
-
-// The unit's text. Input: this binary and the agent dir. ExecStart expands $ only in arguments, not
-// in the command (systemd-analyze verify, systemd 260). The comment names the keys file with Rust's
-// escapes, quoted, so no character of it can end the comment's line.
-fn unit_text(exe: &str, agent_dir: &Path) -> String {
-    let environment: String = UNIT_PATHS.iter().filter_map(|name| Some(format!("Environment={}\n", unit_word(&format!("{name}={}", std::env::var(name).ok()?))))).collect();
-    let env_file = agent_dir.join(ENV_FILE).display().to_string();
-    let (line, unread) = env_file_line(&env_file).map_or((String::new(), " (its name can't be written in a unit, so it isn't read)"), |line| (line, ""));
-    format!(
-        "# Written by piccosta, which keeps it up to date; with `manager.autostart` off in its settings, `systemctl --user disable --now piccosta-assistant` stops it.\n# Keys the assistant needs that the terminal has only in its environment (OPENCODE_API_KEY, say) go in \"{}\"{unread}, one NAME=value a line, readable by you alone (chmod 600); none are written here.\n[Unit]\nDescription=piccosta assistant\n\n[Service]\nExecStart={} assistant\n{environment}{line}Restart=on-failure\nRestartSec={RESTART_SECONDS}\nKillMode=process\n\n[Install]\nWantedBy=default.target\n",
-        env_file.escape_debug(),
-        unit_word(exe)
-    )
-}
-
-// With `manager.autostart: true` in settings, make sure the assistant is running, from the terminal
-// UI, so it needn't be set up by hand. Off unless asked for: it's a background service, on a login
-// the user may not have. Where systemd runs the user's session, piccosta writes its unit (unit_text:
-// this binary, and the PATH and paths it was started with, so `claude` and the rest are found) and enables it, so it
-// starts at login and comes back if it fails; elsewhere it starts as a detached process of its
-// own. With PICCOSTA_AGENT_DIR set (a second agent dir, a test) it's off, since the unit serves the
-// default one, and so it is for a terminal UI an agent's command started (a test driving it).
-// `asked`: the user asked for it (/assistant), so it starts whatever the setting says, and a unit
-// already there is started as it is (it may run a build the user chose), not rewritten.
-// Output: what it did, for a notice, or None when it's off or already running.
-pub fn ensure_running(settings: &crate::config::Settings, asked: bool) -> Option<String> {
-    let agent_dir = crate::config::agent_dir();
-    if session_file(&agent_dir).is_some_and(|file| crate::runtime::running(&file)) {
-        return None;
-    }
-    if (!asked && settings.get("manager.autostart").and_then(Value::as_bool) != Some(true)) || own_agent_dir() || started_by_agent() {
-        return None;
-    }
-    let exe = crate::proc::exe().ok()?.to_string_lossy().into_owned();
-    let systemctl = |words: &[&str]| std::process::Command::new("systemctl").arg("--user").args(words).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|status| status.success());
-    let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| Some(crate::config::home().join(".config")))?;
-    if systemctl(&["show-environment"]) {
-        let unit = unit_text(&exe, &agent_dir);
-        let path = config.join("systemd/user").join(UNIT);
-        if !(asked && path.exists()) && fs::read_to_string(&path).ok().as_deref() != Some(unit.as_str()) {
-            fs::create_dir_all(path.parent()?).ok()?;
-            fs::write(&path, unit).ok()?;
-            systemctl(&["daemon-reload"]);
-        }
-        return Some(if systemctl(&["enable", "--now", UNIT]) { format!("Started the assistant ({UNIT})") } else { format!("Couldn't start {UNIT}; `systemctl --user status {UNIT}` says why") });
-    }
-    let _ = fs::create_dir_all(home(&agent_dir));
-    let log = fs::File::create(home(&agent_dir).join("assistant.log")).ok();
-    let mut command = std::process::Command::new(exe);
-    command.arg("assistant").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null());
-    command.stderr(log.map_or(std::process::Stdio::null(), std::process::Stdio::from));
-    Some(match crate::proc::own_session(&mut command).spawn() {
-        Ok(_) => "Started the assistant".into(),
-        Err(error) => format!("Couldn't start the assistant: {error}"),
-    })
-}
-
-// `piccosta assistant`: run the assistant until SIGTERM. Messages come through its runtime (the
-// TUI, `piccosta tell`), from its lanes as their turns end, and from its schedules; each goes in
-// with the time and where it came from. It also fires unattended sessions' check-ins.
-pub async fn run(args: crate::cli::Args) -> Result<std::process::ExitCode, String> {
-    tokio::task::LocalSet::new().run_until(serve(args)).await
-}
-
-async fn serve(args: crate::cli::Args) -> Result<std::process::ExitCode, String> {
-    users_only()?;
-    let agent_dir = crate::config::agent_dir();
-    let home = home(&agent_dir);
-    fs::create_dir_all(&home).map_err(|error| format!("{}: {error}", home.display()))?;
-    let host = Arc::new(Host::for_args_at(&args, home.clone()));
-    // Its file is written from the start, so it can be locked and messaged at once.
-    let mut session = match session_file(&agent_dir) {
-        Some(path) => crate::session::Session::open(&path, &home).map_err(|error| error.to_string())?,
-        None => {
-            let mut session = crate::session::Session::create(&home, Some(&host.session_dir));
-            make(&agent_dir, &mut session, Role::Assistant).map_err(|error| error.to_string())?;
-            session
-        }
-    };
-    session.persist_now().map_err(|error| error.to_string())?;
-    let file = session.file().ok_or("the manager needs a session file")?.to_path_buf();
-    fs::write(home.join("session"), file.to_string_lossy().as_bytes()).map_err(|error| error.to_string())?;
-    // Its notes go to the assistant's log. Unless `manager.model`/`manager.thinking` or the
-    // command line say otherwise, it runs on the user's default model, like any new session.
-    let (model, thinking, note) = host.launch(&args)?;
-    let model = model.or_else(|| host.settings.get("manager.model").and_then(Value::as_str).map(str::to_string));
-    if let Some(note) = note {
-        eprintln!("{note}");
-    }
-    // A restart carries on at the level the session had, or the one its model was last set to
-    // by hand (host.rs open).
-    let thinking = thinking.or_else(|| host.settings.get("manager.thinking").and_then(Value::as_str).map(str::to_string));
-    if let Some(listing) = host.listing(Some(&session), model.as_deref()) {
-        listing.await;
-    }
-    let (agent, shared) = host.open(session, model.as_deref(), thinking.as_deref(), Box::new(|_| {}), false)?;
-    let (commands, mut task) = crate::runtime::spawn(host.clone(), agent, shared, true, false, |done| {
-        if let Err(error) = done.result {
-            eprintln!("piccosta manager: {error}");
-        }
-    });
-    // Cover unattended sessions too, including advisors and lanes whose print run ended.
-    let timers = tokio::task::spawn_local(crate::tools::checkin::watch(agent_dir, None));
-    // A user closing the runtime must also end the service, so a later start can run it again.
-    tokio::select! { _ = crate::proc::termination(true) => {}, _ = &mut task => {} }
-    timers.abort();
-    drop(commands);
-    if !task.is_finished() { let _ = tokio::time::timeout(Duration::from_secs(5), task).await; }
-    crate::voice::shutdown(false).await;
-    crate::provider::shutdown().await;
-    Ok(std::process::ExitCode::SUCCESS)
+    vec![
+        Arc::new(SessionsTool { agent_dir: agent_dir.to_path_buf(), quota }),
+        Arc::new(LedgerTool { home: project_home(agent_dir, cwd), notify: notify_command(settings) }),
+    ]
 }

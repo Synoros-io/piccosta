@@ -31,6 +31,7 @@ use std::path::{Path, PathBuf};
 // What a model is told when it takes over a subagent's session from one that failed.
 const CARRY_ON: &str = "The previous model stopped with an error before finishing. Carry on with the task from where it got to.";
 pub const CHILD_ENV: &str = "PICCOSTA_SUBAGENT";
+pub const PARENT_FILE_ENV: &str = "PICCOSTA_SUBAGENT_PARENT_FILE";
 // The tool's name, as the model calls it.
 pub const NAME: &str = "subagent";
 // Linux's cap on one argument (MAX_ARG_STRLEN), which the whole command `bash -c` runs must fit under.
@@ -118,10 +119,8 @@ impl SubagentTool {
     // failed one did in its context, saying so; a run that saved nothing starts the task afresh.
     // Its first line names the job and the task, which is what a background job's message shows.
     fn command(&self, job: &Job, task: &str, message: &str, (models, skipped): (Vec<String>, Vec<String>), context: &ToolContext) -> Result<String, String> {
-        let exe = std::env::current_exe().map_err(|error| format!("could not find piccosta's own binary: {error}"))?;
-        // A binary replaced while it runs (a rebuild) reads as "<path> (deleted)"; the new one at
-        // that path is the one to start.
-        let exe = exe.to_string_lossy().trim_end_matches(" (deleted)").to_string();
+        // The path a rebuild leaves (proc::exe), whose new binary is the one to start.
+        let exe = crate::proc::exe().map_err(|error| format!("could not find piccosta's own binary: {error}"))?.to_string_lossy().into_owned();
         // The subagent's one session file, which each model after a failure carries on.
         let file = context.session_file.as_ref().map(|parent| {
             let stamp = crate::clock::iso_from_ms(crate::clock::now_ms()).replace([':', '.'], "-");
@@ -135,7 +134,8 @@ impl SubagentTool {
             flags.push(format!("--append-system-prompt {}", quote(&job.prompt)));
         }
         let flags = flags.join(" ");
-        let run = |model: &String| format!("{CHILD_ENV}={} {} -p --model {} {flags}", quote(&job.name), quote(&exe), quote(model));
+        let parent = context.session_file.as_ref().map_or_else(String::new, |file| format!("{PARENT_FILE_ENV}={} ", quote(&file.to_string_lossy())));
+        let run = |model: &String| format!("{parent}{CHILD_ENV}={} {} -p --model {} {flags}", quote(&job.name), quote(&exe), quote(model));
         let mut runs = vec![format!("printf '%s' \"$task\" | {}", run(&models[0]))];
         for pair in models.windows(2) {
             let note = quote(&format!("[subagent {}: {} failed, so {} carries on]", job.name, pair[0], pair[1]));
@@ -205,13 +205,10 @@ impl Tool for SubagentTool {
         Some("Hand a task to a subagent job, which runs on the model the user set for it")
     }
 
-    // Who's who among the agents and how to start one, since agents started assistants and managers
-    // of their own, ran agents through bash, and handed off long work as one-shot subagents.
     fn prompt_guidelines(&self) -> &'static [&'static str] {
         &[
-            "The assistant and the project managers are the user's: the user makes them. Never start or stop one unless the user asks",
-            "Start other agents only with the subagent tool (a manager also has sessions), never through bash: no piccosta, claude or codex commands",
-            "A subagent does one task with a clear end and answers once; it can't be messaged meanwhile and starts no agents itself. Long work that needs steering is a manager's lane (sessions start), not a subagent",
+            "Start other agents only with the subagent or sessions tool, never through bash: no piccosta, claude or codex commands",
+            "A subagent does one task with a clear end and answers once; it can't be messaged meanwhile and starts no agents itself. Long work that needs steering is a session lane (sessions start), not a subagent",
             "In a subagent's task, say what to do, where to look, what's already settled, what to send back and when to stop",
             "You answer for what you start: read a subagent's answer before you pass it on, and check the claims you repeat",
         ]

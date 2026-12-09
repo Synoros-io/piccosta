@@ -15,7 +15,8 @@ const WAIT: Duration = Duration::from_secs(2);
 const MAX_REQUEST_BYTES: usize = 16 * 1024;
 const MAX_CLIENTS: usize = 8;
 const MAX_QUEUED_REQUESTS: usize = 4;
-type Opened = Result<crate::session::Follower, String>;
+// A session `open` names, read off the UI's thread: its file, title and folder.
+type Opened = Result<(PathBuf, String, PathBuf), String>;
 pub(super) struct Request {
     value: Value,
     opened: Option<Opened>,
@@ -61,10 +62,10 @@ impl Control {
                             if !line.ends_with(b"\n") { return None; }
                             let value: Value = serde_json::from_slice(&line).ok()?;
                             let opened = if value["do"] == "open" {
-                                let file = value["file"].as_str().unwrap_or_default().to_string();
-                                // Keep this client counted until its bounded read finishes. Timing out
+                                let asked = value.clone();
+                                // Keep this client counted until its bounded ask finishes. Timing out
                                 // spawn_blocking would leave work behind and let new clients pile it up.
-                                Some(tokio::task::spawn_blocking(move || read_session(&file)).await.ok()?)
+                                Some(tokio::task::spawn_blocking(move || named_session(&asked)).await.ok()?)
                             } else { None };
                             let (answer, reply) = oneshot::channel();
                             let (written, received) = oneshot::channel();
@@ -84,11 +85,12 @@ impl Control {
     }
 }
 
-// Read and validate away from the UI. Check the opened handle too: a path can be replaced
-// between metadata and open. Nonblocking open keeps that race from waiting on a Unix FIFO.
-fn read_session(file: &str) -> Opened {
-    let path = Path::new(file).canonicalize().map_err(|error| error.to_string())?;
-    crate::session::Follower::open(&path).map_err(|error| error.to_string())
+// The session `open` names (an id, an id's start or a name, the asker's directory's first), as
+// this machine's host finds it (listing.rs), with its title and folder for its row. Away from the UI.
+fn named_session(asked: &Value) -> Opened {
+    let found = crate::service::ask(json!({"do": "list", "scope": "resume", "cwd": asked["cwd"], "query": asked["name"]}), WAIT)?;
+    let row: crate::listing::Row = found["sessions"].get(0).cloned().and_then(|row| serde_json::from_value(row).ok()).ok_or_else(|| format!("No session matches \"{}\"", asked["name"].as_str().unwrap_or_default()))?;
+    Ok((row.file, row.title, row.cwd))
 }
 
 // CLI control never starts a model, refreshes a catalog or writes a session. Status comes from
@@ -125,8 +127,7 @@ pub fn cli(arguments: &[String]) -> Result<(), String> {
     let (file, status) = chosen.first().ok_or("No matching running TUI; see `piccosta tui`")?;
     let mut request = json!({"do": command});
     if command == "open" {
-        let host = crate::host::Host::for_args(&crate::cli::Args::default());
-        request["file"] = json!(host.find_session(&words[1])?.canonicalize().map_err(|error| error.to_string())?);
+        (request["name"], request["cwd"]) = (json!(words[1]), json!(std::env::current_dir().unwrap_or_default()));
     }
     match ask(file, request, WAIT) {
         Asked::Answered(reply) if reply["ok"] == true => { println!("{}", json!({"tui": status["id"], "result": reply})); Ok(()) }
@@ -144,17 +145,16 @@ impl App {
         let result = match request.value["do"].as_str() {
             Some("status") => Ok(json!({
                 "pid": std::process::id(), "active": self.active, "focus": self.focus,
-                "panes": self.panes.iter().map(|pane| match pane.target { super::Target::Session(slot) => self.slots[slot].path.clone(), super::Target::Scratchpad(_) => None }).collect::<Vec<_>>(),
+                "panes": self.panes.iter().map(|pane| match pane.target { super::Target::Session(slot) => self.slots[slot].path.clone(), _ => None }).collect::<Vec<_>>(),
                 "scratchpads": self.panes.iter().filter_map(|pane| match pane.target { super::Target::Scratchpad(board) => Some(self.scratchpads[board].path.clone()), _ => None }).collect::<Vec<_>>(),
-                "open": self.slots.iter().filter(|slot| slot.opened).map(|slot| json!({"id": slot.id, "file": slot.path, "title": slot.title, "working": slot.busy() || slot.working_elsewhere})).collect::<Vec<_>>(),
-                "restarting": self.restart_waiting
+                "open": self.slots.iter().filter(|slot| slot.opened).map(|slot| json!({"id": slot.id, "file": slot.path, "node": slot.remote.as_ref().map(|remote| &remote.node), "title": slot.title, "working": slot.busy()})).collect::<Vec<_>>(),
             })),
-            Some("open") if self.single => { self.retire(request.opened.take()); Err(super::SINGLE.into()) }
-            Some("open") if self.restart_waiting || self.quit => { self.retire(request.opened.take()); Err("TUI is restarting".into()) }
-            Some("open") => request.opened.unwrap().and_then(|reader| self.open_background(reader)).map(|()| json!({"ok": true})),
+            Some("open") if self.single => Err(super::SINGLE.into()),
+            Some("open") if self.quit => Err("TUI is quitting".into()),
+            Some("open") => request.opened.take().unwrap_or_else(|| Err("no session named".into())).and_then(|opened| self.open_background(opened)).map(|()| json!({"ok": true})),
             Some("restart") => {
                 self.command("restart");
-                Ok(json!({"ok": true, "waiting": self.slots.iter().any(super::Slot::busy)}))
+                Ok(json!({"ok": true}))
             }
             _ => Err("No such TUI control request".into()),
         };
@@ -162,30 +162,17 @@ impl App {
         let _ = request.answer.send(reply);
         // Only exec needs the wire acknowledgement. The event loop still takes input and updates
         // while a slow client reads; ordinary replies never hold up another request.
-        if restart { self.restart_replies.push(request.written); }
+        if restart { self.restart_written = Some(request.written); }
         redraw
     }
 
-    fn open_background(&mut self, reader: crate::session::Follower) -> Result<(), String> {
-        let path = reader.session.file().unwrap().to_path_buf();
-        let existing = self.slots.iter().position(|slot| slot.path.as_ref() == Some(&path));
-        let slot = existing.unwrap_or_else(|| {
-            self.slots.push(super::Slot { saved: true, ..super::Slot::new(Some(path), super::NEW_TITLE.into()) });
-            self.slots.len() - 1
-        });
-        if self.slots[slot].closing { self.retire(reader); return Err("The session is still closing.".into()); }
-        // Just a sidebar row, not a new runtime or a prompt. Existing live views stay untouched.
-        if self.slots[slot].live.is_none() {
-            let ticket = std::sync::Arc::downgrade(&self.slots[slot].incarnation);
-            let host = self.host.clone();
-            self.asks.send(Box::new(move |worker| {
-                let followed = if ticket.strong_count() == 0 { None } else { Some(worker.start(slot, ticket.clone(), reader, &host)) };
-                (slot, super::Update::Followed(ticket, Box::new(Ok(followed))))
-            })).map_err(|_| "the delivery thread has stopped".to_string())?;
-            self.slots[slot].followed = true;
-            self.slots[slot].follow_pending = true;
-        } else { self.retire(reader); }
-        self.slots[slot].opened = true;
+    // A session another program named, as a sidebar row kept open here; nothing runs for it.
+    fn open_background(&mut self, (path, title, cwd): (PathBuf, String, PathBuf)) -> Result<(), String> {
+        let slot = self.open(path);
+        if self.slots[slot].closing { return Err("The session is still closing.".into()); }
+        let view = &mut self.slots[slot];
+        if view.title == super::NEW_TITLE { (view.title, view.cwd) = (title, cwd); }
+        view.opened = true;
         self.save_state().map_err(|error| error.to_string())
     }
 }

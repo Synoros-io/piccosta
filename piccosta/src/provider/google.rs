@@ -86,8 +86,9 @@ fn build_body(request: &Request<'_>) -> Result<Value, String> {
             contents.push(json!({"role":role,"parts":parts}));
         }
     }
-    let mut body =
-        json!({"contents":contents,"generationConfig":{"maxOutputTokens":estimate::max_output_tokens(model.context_window, model.max_tokens, &resolved)}});
+    let estimated_max = estimate::max_output_tokens(model.context_window, model.max_tokens, &resolved);
+    let max_output = request.max_output_tokens.map_or(estimated_max, |cap| estimated_max.min(cap));
+    let mut body = json!({"contents":contents,"generationConfig":{"maxOutputTokens":max_output}});
     if !system.is_empty() {
         body["systemInstruction"] = json!({"parts":[{"text":system}]});
     }
@@ -152,7 +153,7 @@ fn handle(chunk: Value, output: &mut AssistantMessage, model: &crate::model::Mod
             } else if part.get("text").is_some() || signature.is_some() {
                 let text = part["text"].as_str().unwrap_or_default().to_string();
                 if part["thought"] == true {
-                    Content::Thinking { thinking: text, thinking_signature: signature, redacted: None }
+                    Content::Thinking { thinking: text, thinking_signature: signature, redacted: None, update: None }
                 } else {
                     Content::Text { text, text_signature: signature }
                 }
@@ -203,8 +204,13 @@ pub async fn stream(request: &Request<'_>, events: &mpsc::UnboundedSender<Stream
         let mut url = reqwest::Url::parse(&format!("{}/", request.model.base_url.trim_end_matches('/'))).map_err(|error| error.to_string())?;
         url.path_segments_mut().map_err(|_| "Google base URL cannot hold path segments".to_string())?.pop_if_empty().push("models").push(&format!("{}:streamGenerateContent", request.model.id));
         url.query_pairs_mut().append_pair("alt", "sse");
+        // The key goes in Google's own header. Google's API refuses a request that also carries it
+        // as a bearer token (401 UNAUTHENTICATED, checked 2026-12-01), so post_openai gets the
+        // credential without its key there; opencode's gateway keeps both, as it always had them.
         let extra = vec![("x-goog-api-key", request.credential.key.clone())];
-        let response = super::post_openai(request.model, url.into(), request.credential, request.session_id, extra, &body).await?;
+        let unkeyed = crate::auth::Credential { key: String::new(), ..request.credential.clone() };
+        let credential = if super::is_opencode(request.model) { request.credential } else { &unkeyed };
+        let response = super::post_openai(request.model, url.into(), credential, request.session_id, extra, &body).await?;
         send(StreamEvent::Start);
         super::sse::read_events(response, BODY_IDLE_TIMEOUT, "Google", |chunk| handle(chunk, &mut output, request.model, &mut send)).await?;
         if output.stop_reason == StopReason::Pending { return Err("Google stream ended without a finish reason".into()); }

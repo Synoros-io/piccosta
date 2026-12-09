@@ -14,6 +14,8 @@ const BOOT_ID_FILE: &str = "/proc/sys/kernel/random/boot_id";
 // Where /proc/<pid>/stat keeps the start time (field 22, clock ticks since boot), counted among the
 // fields after the name's ')', which start at field 3, the state (proc_pid_stat(5)).
 const STAT_START: usize = 22 - 3;
+// And the parent's pid, field 4.
+const STAT_PARENT: usize = 4 - 3;
 
 pub fn boot_id() -> String {
     std::fs::read_to_string(BOOT_ID_FILE).unwrap_or_default().trim().to_string()
@@ -26,6 +28,13 @@ pub fn start(pid: i32) -> Option<u64> {
     let fields: Vec<&str> = text.rsplit_once(')')?.1.split_whitespace().collect();
     (*fields.first()? != "Z").then_some(())?;
     fields.get(STAT_START)?.parse().ok()
+}
+
+// The process that started `pid` (or init, or a subreaper, once that one is gone). None once it's
+// gone itself.
+pub fn parent(pid: i32) -> Option<i32> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    text.rsplit_once(')')?.1.split_whitespace().nth(STAT_PARENT)?.parse().ok()
 }
 
 // One process, known for sure: a pidfd, and its pid for reading /proc.

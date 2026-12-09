@@ -111,6 +111,23 @@ fn timestamp_of(message: &Message) -> i64 {
 // for the messages after it, or all estimates when no response reported usage. A response's usage
 // stops applying once an earlier-dated message (a compaction summary, say) was put ahead of it.
 pub fn context_estimate(messages: &[Message]) -> u64 {
+    match reported(messages) {
+        Some((tokens, index)) => tokens + after_count(messages, index),
+        None => messages.iter().map(message_tokens).sum(),
+    }
+}
+
+// The estimate of what came after the reply at `index`, whose count is the context's size then.
+// An external agent (ACP) keeps its own context, and its count already covers every step and result
+// of its turn, which the session holds after that reply (a turn saved before its steps were kept
+// as they ended has all of them there). Only a user message it hasn't been sent adds to it.
+fn after_count(messages: &[Message], index: usize) -> u64 {
+    let external = matches!(&messages[index], Message::Assistant(reply) if super::is_external_agent(&reply.api));
+    messages[index + 1..].iter().filter(|message| !external || matches!(message, Message::User(_))).map(message_tokens).sum()
+}
+
+// The latest usable reported usage and where it is (context_estimate says which apply).
+fn reported(messages: &[Message]) -> Option<(u64, usize)> {
     let mut latest_prefix_timestamp = i64::MIN;
     let mut usage_at: Option<(u64, usize)> = None;
     for (index, message) in messages.iter().enumerate() {
@@ -124,9 +141,18 @@ pub fn context_estimate(messages: &[Message]) -> u64 {
         }
         latest_prefix_timestamp = latest_prefix_timestamp.max(timestamp_of(message));
     }
-    match usage_at {
-        Some((tokens, index)) => tokens + messages[index + 1..].iter().map(message_tokens).sum::<u64>(),
-        None => messages.iter().map(message_tokens).sum(),
+    usage_at
+}
+
+// A whole request's size as compaction's trigger measures the context (context_estimate): the
+// model's own count of what it was last sent, which covers its tools and system text, plus
+// estimates for what came after; with no count to go on, the estimate of all of it
+// (request_tokens). Estimating it all at CHARS_PER_TOKEN put a request the model had counted at
+// 232,587 tokens at 324,050 (slci compaction-test full1, f207-stock-1), past a window it fit.
+pub fn request_estimate(model: &Model, messages: &[Message]) -> u64 {
+    match reported(messages) {
+        Some((tokens, index)) => tokens + after_count(messages, index),
+        None => request_tokens(model, messages),
     }
 }
 

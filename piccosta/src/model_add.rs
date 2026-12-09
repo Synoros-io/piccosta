@@ -6,7 +6,8 @@ use std::{fs, io::{self, IsTerminal, Write}, path::Path};
 
 pub const APIS: [&str; 4] = ["openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai"];
 
-#[derive(Default)]
+// Serialized between a window and the host it adds models on: each step of /models add is a request.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct Addition {
     pub base: String,
     pub name: String,
@@ -15,6 +16,25 @@ pub struct Addition {
     pub literal: bool,
     pub models: Vec<String>,
     pub manual: bool,
+    // What the server said when it last refused: Google's 403 names its reason (the API not enabled
+    // for the key's project, a restricted key), and without it a refused key looks like a missing one.
+    #[serde(default)]
+    pub refusal: String,
+}
+
+// How much of a refusal's message is kept: Google's longest, the API-not-enabled one with its
+// console link, runs about 250 characters.
+const REFUSAL_CHARS: usize = 400;
+
+// A server's own reason for an answer that isn't a model list, where Google, OpenAI and Anthropic
+// put it (error.message, error, message). Input: the answer and the key it was asked with. Output:
+// "HTTP <status>: <reason>", the key cut out of it and its length bounded.
+async fn server_reason(response: reqwest::Response, key: &str) -> String {
+    let status = response.status().as_u16();
+    let body = response.json::<Value>().await.unwrap_or(Value::Null);
+    let message = body["error"]["message"].as_str().or(body["error"].as_str()).or(body["message"].as_str()).unwrap_or("no reason given");
+    let message = if key.is_empty() { message.to_string() } else { message.replace(key, "[key]") };
+    format!("HTTP {status}: {}", message.chars().take(REFUSAL_CHARS).collect::<String>())
 }
 
 pub enum Probe {
@@ -33,7 +53,8 @@ impl Addition {
         Ok(Self { base: url.as_str().trim_end_matches('/').into(), name, api: APIS[0].into(), ..Self::default() })
     }
 
-    // Probe only the given origin. No response body or credential is included in an error.
+    // Probe only the given origin. No credential is included in an error; a refusal keeps the
+    // server's own message, with the key cut out of it.
     pub async fn probe(&mut self, agent_dir: &Path) -> Result<Probe, String> {
         let settings = config::Settings::load(agent_dir, None);
         let client = model::list_client(&settings).redirect(reqwest::redirect::Policy::none()).build().map_err(|_| "Couldn't create the model-list client")?;
@@ -43,21 +64,29 @@ impl Addition {
             bases.push(format!("{}/v1", self.base));
         }
         let (mut needs_key, mut failure) = (false, None);
+        self.refusal.clear();
         for base in bases {
             let mut request = client.get(format!("{base}/models"));
             if !key.is_empty() {
                 request = request.bearer_auth(&key).header("x-api-key", &key).header("x-goog-api-key", &key).header("anthropic-version", crate::provider::anthropic_messages::ANTHROPIC_VERSION);
             }
-            let response = request.send().await.map_err(|_| "Couldn't reach the server's model list")?;
+            let mut response = request.send().await.map_err(|_| "Couldn't reach the server's model list")?;
+            // Google's API refuses its key when the request also carries it as a bearer token (401
+            // UNAUTHENTICATED, checked 2026-12-01), so a refused key is offered once more in
+            // Google's own header alone, to the same server.
+            if !key.is_empty() && matches!(response.status().as_u16(), 401 | 403) {
+                response = client.get(format!("{base}/models")).header("x-goog-api-key", &key).send().await.map_err(|_| "Couldn't reach the server's model list")?;
+            }
             if matches!(response.status().as_u16(), 401 | 403) {
                 needs_key = true;
+                self.refusal = server_reason(response, &key).await;
                 continue;
             }
             if response.status() == reqwest::StatusCode::NOT_FOUND || response.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED {
                 continue;
             }
             if !response.status().is_success() {
-                failure = Some(format!("Model-list probe returned HTTP {}", response.status().as_u16()));
+                failure = Some(format!("Model-list probe returned {}", server_reason(response, &key).await));
                 continue;
             }
             let body = response.json::<Value>().await.unwrap_or(Value::Null);
@@ -115,14 +144,21 @@ impl Addition {
         if self.manual {
             provider["models"] = self.models.iter().map(|id| json!({"id": id})).collect();
         }
+        let saved = provider.clone();
+        let mut kept = self.models.len();
         providers.insert(self.name.clone(), provider);
         auth::write_private_json(&path, &Value::Object(file)).map_err(|error| error.to_string())?;
-        if !self.manual {
+        if self.api == "google-generative-ai" {
+            // Google's list says more than its ids (limits, which models chat and think), so it's
+            // fetched again with the key as saved, through the conversion a refresh uses.
+            let config: model::ProviderConfig = serde_json::from_value(saved).map_err(|error| error.to_string())?;
+            kept = model::keep_fetched_list(agent_dir, &self.name, &config).await?;
+        } else if !self.manual {
             // The probe is the same refresh without a second network trip. Make it pickable now.
             let config: model::ProviderConfig = serde_json::from_value(json!({"baseUrl": base, "api": self.api})).map_err(|error| error.to_string())?;
             model::keep_added_list(agent_dir, &self.name, &self.models, &config)?;
         }
-        Ok(format!("Added {}: {} models ({})", self.name, self.models.len(), self.api))
+        Ok(format!("Added {}: {kept} models ({})", self.name, self.api))
     }
 }
 
@@ -271,10 +307,11 @@ pub async fn cli(arguments: &[String]) -> Result<(), String> {
         if addition.key.is_empty() { return Err("The key on stdin is empty".into()); }
     }
     if matches!(addition.probe(&agent_dir).await?, Probe::KeyNeeded) {
-        if key_given { return Err("The server rejected the key (401/403)".into()); }
+        if key_given { return Err(format!("The server rejected the key ({})", addition.refusal)); }
         addition.key = ask("Key (hidden; paste, $VAR or !command)", true)?;
-        if addition.key.is_empty() || matches!(addition.probe(&agent_dir).await?, Probe::KeyNeeded) {
-            return Err("The server rejected the key (401/403)".into());
+        if addition.key.is_empty() { return Err("No key was given".into()); }
+        if matches!(addition.probe(&agent_dir).await?, Probe::KeyNeeded) {
+            return Err(format!("The server rejected the key ({})", addition.refusal));
         }
     }
     if let Some(api) = api { addition.api = api; }

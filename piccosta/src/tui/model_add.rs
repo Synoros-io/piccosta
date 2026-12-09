@@ -1,15 +1,19 @@
-// A few ordinary pickers and text inputs; the secret lives here, never in a session or draft.
-use super::{App, Picker, Update};
+// A few ordinary pickers and text inputs; the secret lives here, never in a session or draft. The
+// models are added on the focused pane's host: it probes the endpoint and writes its models.json, and
+// a key typed here goes to it with the addition (its own credential store keeps it).
+use super::{App, Picker};
 use crate::model_add::{Addition, Probe, APIS};
+use serde_json::{Value, json};
 
 impl App {
     fn model_input(&mut self, title: &'static str, initial: String, masked: bool, apply: fn(&mut App, String)) {
-        self.picker = Some(Picker { title: title.to_string(), answer: None, cancel: None, items: Vec::new(), filter: initial, selected: 0, apply, delete: None, confirming: false, free: None, text: true, masked });
+        self.picker = Some(Picker { title: title.to_string(), answer: None, cancel: None, question: None, items: Vec::new(), filter: initial, selected: 0, apply, delete: None, confirming: false, free: None, text: true, masked });
     }
 
     pub(super) fn add_model(&mut self) {
         self.model_flow += 1;
         self.model_add = None;
+        self.model_host = self.pane_place().0.map(str::to_string);
         self.model_input("add models · base URL", String::new(), false, |app, base| {
             match Addition::new(&base) {
                 Ok(addition) => { app.model_add = Some(addition); app.probe_model(); }
@@ -19,22 +23,30 @@ impl App {
     }
 
     fn probe_model(&mut self) {
-        let Some(mut addition) = self.model_add.take() else { return };
-        let (sender, agent_dir, flow) = (self.sender.clone(), self.host.agent_dir.clone(), self.model_flow);
+        let Some(addition) = self.model_add.take() else { return };
+        let flow = self.model_flow;
         self.model_input("Probing endpoint…", String::new(), false, |_, _| {});
-        self.model_probe = Some(tokio::spawn(async move {
-            let result = addition.probe(&agent_dir).await.map(|probe| (addition, probe));
-            let _ = sender.send((0, Update::ModelProbe(flow, result)));
-        }).abort_handle());
+        self.model_probe = true;
+        self.host_ask(self.model_host.clone(), json!({"do": "host", "what": "models-probe", "addition": addition}), crate::attach::client::SHORT_REPLY, move |answer| super::remote::Reply::ModelProbe(flow, answer));
     }
 
-    pub(super) fn probed_model(&mut self, flow: u64, result: Result<(Addition, Probe), String>) {
+    // The host's probe: the addition as it found it (its API, name and models), and whether the
+    // endpoint wants a key. One for an add since cancelled or started over is dropped.
+    pub(super) fn probed_model(&mut self, flow: u64, answer: Result<Value, String>) {
         if flow != self.model_flow { return; }
-        self.model_probe = None;
+        self.model_probe = false;
         self.picker = None;
+        let result = answer.and_then(|answer| {
+            let addition: Addition = serde_json::from_value(answer["addition"].clone()).map_err(|error| format!("the host answered something else: {error}"))?;
+            Ok((addition, if answer["keyNeeded"] == true { Probe::KeyNeeded } else { Probe::Ready }))
+        });
         match result {
             Err(error) => self.notice = Some(error),
             Ok((addition, probe)) => {
+                // A refused key says why, in the server's words, before the key is asked for again.
+                if matches!(probe, Probe::KeyNeeded) && !addition.key.is_empty() && !addition.refusal.is_empty() {
+                    self.notice = Some(format!("the server refused the key: {}", addition.refusal));
+                }
                 self.model_add = Some(addition);
                 match probe {
                     Probe::KeyNeeded => self.pick("server needs a key · choose its source", vec!["paste key (hidden)".into(), "environment variable".into(), "command".into()], "", |app, source| {
@@ -75,10 +87,6 @@ impl App {
 
     fn save_model(&mut self) {
         let Some(addition) = self.model_add.take() else { return };
-        let (sender, agent_dir) = (self.sender.clone(), self.host.agent_dir.clone());
-        tokio::spawn(async move {
-            let result = addition.save(&agent_dir).await.unwrap_or_else(|error| error);
-            let _ = sender.send((0, Update::Report(result)));
-        });
+        self.host_ask(self.model_host.clone(), json!({"do": "host", "what": "models-save", "addition": addition}), crate::attach::client::SHORT_REPLY, super::remote::Reply::Said);
     }
 }

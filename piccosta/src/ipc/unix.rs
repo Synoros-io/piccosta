@@ -27,6 +27,16 @@ fn address(file: &Path) -> std::io::Result<(Option<std::fs::File>, PathBuf)> {
         Ok((None, dir.join(format!("{name}.sock"))))
     }
 }
+// The real socket name, without Linux's transient /proc/self/fd spelling, for a local probe
+// in another process (costa inventory). The caller checks that it fits in sun_path.
+pub(crate) fn socket_address(file: &Path) -> std::io::Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    let path = crate::runtime::socket_path(file);
+    #[cfg(target_os = "macos")]
+    let (_, path) = address(file)?;
+    std::path::absolute(path)
+}
+
 pub fn remove(file: &Path) {
     if let Ok((_dir, address)) = address(file) { let _ = std::fs::remove_file(address); }
 }
@@ -62,12 +72,36 @@ pub async fn connect_async(file: &Path) -> std::io::Result<tokio::net::UnixStrea
     let (_dir, address) = address(file)?;
     tokio::net::UnixStream::connect(address).await
 }
+// How long a socket waits after a failed accept before taking the next connection. One second is
+// what hyper's accept loop waits after the same errors (running out of file handles): long enough
+// for handles to come free, short enough that a caller retrying sees no outage.
+const ACCEPT_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+
+// The next connection from this account. A failed accept is the moment's, not the socket's: out
+// of file handles, or a client that hung up before it was taken. Returning it would end the
+// caller's loop, and the socket would stay bound and silent for good while piccosta looks alive,
+// so nothing could reach that session or terminal again (costa-fabric's serve socket did exactly
+// this to a laptop off the LAN, 2026-11-22). So it's said on stderr, once a streak since stderr
+// is the TUI's screen, and the next one is taken.
+// Output: always Ok on Unix; the Result is for the Windows listener's signature.
 pub async fn accept(listener: &Listener) -> std::io::Result<tokio::net::UnixStream> {
+    let mut said = false;
     loop {
-        let (stream, _) = listener.accept().await?;
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(error) => {
+                if !said {
+                    eprintln!("piccosta: a socket couldn't take a connection ({error}); trying every {} s", ACCEPT_RETRY.as_secs());
+                    said = true;
+                }
+                tokio::time::sleep(ACCEPT_RETRY).await;
+                continue;
+            }
+        };
         // File permissions are the first boundary; peer credentials also reject another uid
-        // even if it could bypass those permissions (or they were changed after binding).
-        if stream.peer_cred()?.uid() == unsafe { libc::geteuid() } { return Ok(stream); }
+        // even if it could bypass those permissions (or they were changed after binding). A
+        // client whose credentials can't be read is turned away like another uid's, alone.
+        if stream.peer_cred().is_ok_and(|credentials| credentials.uid() == unsafe { libc::geteuid() }) { return Ok(stream); }
     }
 }
 pub fn client_peer(stream: &tokio::net::UnixStream) -> Option<i32> { stream.peer_cred().ok()?.pid() }

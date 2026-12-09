@@ -1,11 +1,11 @@
-// One registry, ordered the way people look for controls: panes, sessions, scratchpad, input,
+// One registry, ordered the way people look for controls: panes, sessions, scratchpad, files, input,
 // lists, keys. Each row gives its context, group, settings name, plain description and defaults.
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::config::Settings;
 use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Context { Global, Pane, Picker, Selection, Editor, Scratch, Keys }
+pub(super) enum Context { Global, Pane, Picker, Selection, Editor, Scratch, Terminal, Files, Keys }
 use Context::*;
 const DEFAULTS: &[(Context, &str, &str, &str, &[&str])] = &[
     (Pane, "panes", "close-pane", "close this pane", &["ctrl+]", "ctrl+5", "f4"]),
@@ -21,14 +21,26 @@ const DEFAULTS: &[(Context, &str, &str, &str, &[&str])] = &[
     (Pane, "panes", "toggle-sidebar", "show or hide the session sidebar", &["f9"]),
     (Pane, "panes", "narrow-sidebar", "make the sidebar narrower", &["alt+,"]),
     (Pane, "panes", "widen-sidebar", "make the sidebar wider", &["alt+."]),
-    (Pane, "sessions", "sessions", "choose a session to open beside this one", &["ctrl+s"]),
+    (Pane, "sessions", "sessions", "choose a sidebar row to open", &["ctrl+s"]),
     (Pane, "sessions", "new-session", "start a session in a chosen folder", &["ctrl+n"]),
-    (Pane, "sessions", "previous-session", "show the previous sidebar session", &["alt+up", "pageup", "ctrl+pageup", "shift+pageup", "ctrl+shift+pageup"]),
-    (Pane, "sessions", "next-session", "show the next sidebar session", &["alt+down", "pagedown", "ctrl+pagedown", "shift+pagedown", "ctrl+shift+pagedown"]),
+    (Pane, "sessions", "next-machine", "start this project's new sessions and terminals on the next machine", &["f8"]),
+    (Pane, "sessions", "previous-session", "show the previous session or terminal in the sidebar", &["alt+up", "pageup", "ctrl+pageup", "shift+pageup", "ctrl+shift+pageup"]),
+    (Pane, "sessions", "next-session", "show the next session or terminal in the sidebar", &["alt+down", "pagedown", "ctrl+pagedown", "shift+pagedown", "ctrl+shift+pagedown"]),
     (Pane, "sessions", "delete-session", "press twice on an empty draft to trash this session", &["delete"]),
     (Scratch, "scratchpad", "scratch-append", "write a paragraph to append", &["ctrl+e"]),
     (Scratch, "scratchpad", "scratch-edit", "open the scratchpad in your editor", &["f2"]),
     (Scratch, "scratchpad", "scratch-command", "enter a slash command without changing your draft", &["/"]),
+    (Terminal, "terminal", "term-release", "give a terminal pane's keys to piccosta (enter gives them back)", &["f12"]),
+    (Files, "files", "files-open", "open the selected folder, or show the start of the selected file", &["enter", "right"]),
+    (Files, "files", "files-parent", "go up to the parent folder (backspace takes back filter text first)", &["left", "backspace"]),
+    (Files, "files", "files-back", "leave a file's preview, or clear the filter", &["esc"]),
+    (Files, "files", "files-up", "select the previous entry, or scroll a preview up", &["up"]),
+    (Files, "files", "files-down", "select the next entry, or scroll a preview down", &["down"]),
+    (Files, "files", "files-page-up", "move a page up", &["pageup"]),
+    (Files, "files", "files-page-down", "move a page down", &["pagedown"]),
+    (Files, "files", "files-refresh", "list the folder again", &["ctrl+r"]),
+    (Files, "files", "files-command", "enter a slash command without leaving the pane", &["/"]),
+    (Files, "files", "files-copy", "copy the selected file into a folder on this machine", &["f5"]),
     (Pane, "input", "submit", "send a message or submit the current input", &["enter"]),
     (Pane, "input", "send-now", "send queued input now instead of waiting", &["ctrl+x ctrl+s"]),
     (Pane, "input", "newline", "insert a new line without sending", &["alt+enter"]),
@@ -71,8 +83,9 @@ const DEFAULTS: &[(Context, &str, &str, &str, &[&str])] = &[
     (Picker, "lists", "picker-cancel", "close this list or cancel captured keys", &["esc", "ctrl+c"]),
     (Picker, "lists", "picker-delete", "ask to delete the selected item", &["delete", "ctrl+d"]),
     (Picker, "lists", "picker-clear", "clear the search text", &["ctrl+u"]),
-    (Picker, "lists", "picker-up", "select the previous item", &["up"]),
-    (Picker, "lists", "picker-down", "select the next item", &["down"]),
+    (Picker, "lists", "picker-complete", "in a list of folders, take the selected one and show its folders", &["tab"]),
+    (Picker, "lists", "picker-up", "select the previous item", &["up", "alt+up", "pageup", "ctrl+pageup", "shift+pageup", "ctrl+shift+pageup"]),
+    (Picker, "lists", "picker-down", "select the next item", &["down", "alt+down", "pagedown", "ctrl+pagedown", "shift+pagedown", "ctrl+shift+pagedown"]),
     (Picker, "lists", "picker-backspace", "delete a character from the search", &["backspace"]),
     (Picker, "lists", "picker-paste", "paste into the search", &["ctrl+v"]),
     (Global, "keys", "show-keys", "find and change keyboard controls", &["f1"]),
@@ -141,6 +154,8 @@ impl Keys {
                 if value.is_some() == custom && let Err(error) = keys.assign(action, value) { keys.problems.push(format!("keys.{action}: {error}")); }
             }
         }
+        // The one key out of a terminal pane can't be disabled: without it the keyboard stays the program's.
+        if !keys.bindings.iter().any(|binding| binding.action == "term-release") { let _ = keys.assign("term-release", None); keys.problems.push("keys.term-release: can't be disabled; its default is back".into()); }
         keys
     }
 

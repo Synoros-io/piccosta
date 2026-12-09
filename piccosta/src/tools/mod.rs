@@ -11,6 +11,7 @@
 
 pub mod bash;
 pub mod checkin;
+pub mod context;
 pub mod edit;
 pub mod editfix;
 pub mod image;
@@ -21,6 +22,7 @@ pub mod pathhint;
 pub mod paths;
 pub mod plugin;
 pub mod plugin_host;
+pub mod python;
 pub mod read;
 #[cfg(target_os = "linux")]
 pub mod readonly;
@@ -45,6 +47,7 @@ pub mod reaper {
     pub fn hand_over() -> Option<(i32, u32)> { None }
     pub fn adopt(_fd: i32, _pid: u32) {}
 }
+pub mod say;
 pub mod subagent;
 pub mod truncate;
 pub mod validate;
@@ -123,6 +126,12 @@ pub struct ToolShared {
     pub read_only: bool,
     // plugins.callTimeoutSeconds; positive seconds capped at plugin::MAX_CALL_WAIT.
     pub plugin_call_wait: std::time::Duration,
+    // The session's own Python interpreter, started by the first python call.
+    pub python: python::Interpreter,
+    // Per-turn snapshot and pending ContextEdit queue for the `context` tool.
+    pub context: context::ContextShared,
+    // Latest spoken turn stamp for the active call, read by MCP `say` calls outside the turn.
+    pub voice_stamp: std::sync::Mutex<(String, u64)>,
 }
 
 impl ToolShared {
@@ -148,6 +157,9 @@ impl ToolShared {
             web: web::WebShared::new(settings.web(), agent_dir, registry, credentials),
             read_only: false,
             plugin_call_wait: settings.get("plugins.callTimeoutSeconds").and_then(Value::as_u64).filter(|seconds| *seconds > 0).map(std::time::Duration::from_secs).unwrap_or(plugin::CALL_WAIT).min(plugin::MAX_CALL_WAIT),
+            python: python::Interpreter::default(),
+            context: context::ContextShared::default(),
+            voice_stamp: std::sync::Mutex::new((String::new(), 0)),
         }
     }
 }
@@ -172,6 +184,14 @@ pub struct ToolContext<'a> {
     pub cancel: CancellationToken,
     pub updates: Option<mpsc::UnboundedSender<ToolUpdate>>,
     pub shared: Arc<ToolShared>,
+    // Where a python cell's calls ask the session's approval gate, which only the agent loop can
+    // call; None when the session has no gate.
+    pub gate: Option<python::GateLink>,
+    // A call a python cell made: a command stays in the foreground, the cell moves as a whole.
+    pub in_code: bool,
+    // Monotonic id of the active foreground tool batch; gates `context` calls so detached python
+    // cells cannot inspect or mutate a later turn.
+    pub context_turn: Option<u64>,
 }
 
 // Queue order survives cancellation too: the blocking transaction owns both guards through the
@@ -192,10 +212,19 @@ pub fn read_only(name: &str) -> bool {
     builtin().iter().any(|tool| tool.name() == name && tool.read_only())
 }
 
+// One list for the MCP server and its prompt: the outside agent supplies its own built-ins.
+pub fn for_mcp(list: &[Arc<dyn Tool>], settings: &crate::config::Settings, model: &crate::model::Model, shared: &ToolShared) -> Vec<Arc<dyn Tool>> {
+    let builtin = builtin();
+    list.iter().filter(|tool| matches!(tool.name(), "checkin" | say::NAME) || !builtin.iter().any(|own| own.name() == tool.name()))
+        .cloned().chain(python::for_mcp(list, settings, model, shared)).collect()
+}
+
 // The built-in tools, in the order pi lists them, then the web tools.
 pub fn builtin() -> Vec<Arc<dyn Tool>> {
     let mut tools: Vec<Arc<dyn Tool>> = vec![Arc::new(read::ReadTool), Arc::new(bash::BashTool), Arc::new(edit::EditTool), Arc::new(write::WriteTool)];
+    tools.push(Arc::new(context::ContextTool));
     tools.push(Arc::new(checkin::CheckinTool));
+    tools.push(Arc::new(say::SayTool));
     tools.extend(web::tools());
     tools
 }

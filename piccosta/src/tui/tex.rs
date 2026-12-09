@@ -10,7 +10,7 @@
 
 use base64::Engine as _;
 use ratatui::style::Color;
-use ratex_types::color::Color as TexColor;
+pub use ratex_types::color::Color as TexColor;
 use ratex_types::math_style::MathStyle;
 use std::collections::HashMap;
 use std::io::Write;
@@ -148,19 +148,7 @@ impl Tex {
     }
 
     fn image(&mut self, tex: &str, display: bool, max_columns: u16) -> Option<Formula> {
-        let style = if display { MathStyle::Display } else { MathStyle::Text };
-        let ink = self.ink;
-        let png = quietly(|| {
-            let nodes = ratex_parser::parse(tex).ok()?;
-            let layout = ratex_layout::layout(&nodes, &ratex_layout::LayoutOptions { style, color: ink, ..Default::default() });
-            let options = ratex_render::RenderOptions {
-                font_size: self.cell.1 as f32 * EM_PER_CELL_HEIGHT,
-                padding: IMAGE_PADDING,
-                background_color: TexColor::new(0.0, 0.0, 0.0, 0.0),
-                ..Default::default()
-            };
-            ratex_render::render_to_png(&ratex_layout::to_display_list(&layout), &options).ok()
-        })??;
+        let png = typeset(tex, display, self.cell.1 as f32 * EM_PER_CELL_HEIGHT, 1.0, self.ink)?.png;
         // The PNG's size, from its header.
         let width = u32::from_be_bytes(png.get(16..20)?.try_into().ok()?);
         let height = u32::from_be_bytes(png.get(20..24)?.try_into().ok()?);
@@ -271,6 +259,37 @@ thread_local! {
 }
 
 // Run a typesetter on text a model wrote; a panic in it counts as "can't draw this".
+// A formula typeset to a PNG with a transparent background, and its box in logical pixels:
+// `baseline` is how far the text's baseline sits below the image's top edge.
+pub struct Typeset {
+    pub png: Vec<u8>,
+    pub width: f32,
+    pub height: f32,
+    pub baseline: f32,
+}
+
+// Typeset `tex` with RaTeX: block math (`display`) in TeX's display style, inline math in text
+// style. `font_size` is an em in logical pixels; `pixel_ratio` renders that many device pixels to
+// each, so a formula stays sharp on a scaled screen. Output: None when RaTeX can't draw it.
+pub fn typeset(tex: &str, display: bool, font_size: f32, pixel_ratio: f32, ink: TexColor) -> Option<Typeset> {
+    let style = if display { MathStyle::Display } else { MathStyle::Text };
+    quietly(|| {
+        let nodes = ratex_parser::parse(tex).ok()?;
+        let layout = ratex_layout::layout(&nodes, &ratex_layout::LayoutOptions { style, color: ink, ..Default::default() });
+        let options = ratex_render::RenderOptions {
+            font_size,
+            padding: IMAGE_PADDING,
+            background_color: TexColor::new(0.0, 0.0, 0.0, 0.0),
+            device_pixel_ratio: pixel_ratio,
+            ..Default::default()
+        };
+        let png = ratex_render::render_to_png(&ratex_layout::to_display_list(&layout), &options).ok()?;
+        let pixels = |at: std::ops::Range<usize>| Some(u32::from_be_bytes(png.get(at)?.try_into().ok()?) as f32 / pixel_ratio);
+        let (width, height) = (pixels(16..20)?, pixels(20..24)?);
+        Some(Typeset { width, height, baseline: IMAGE_PADDING + layout.height as f32 * font_size, png })
+    })?
+}
+
 fn quietly<T>(work: impl FnOnce() -> T) -> Option<T> {
     DRAWING.with(|drawing| drawing.set(true));
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).ok();

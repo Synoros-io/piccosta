@@ -174,6 +174,7 @@ impl App {
         let slot_index = self.session_index();
         if self.printed.0 != slot_index {
             (self.printed, self.streamed) = ((slot_index, 0), Streamed::default());
+            self.inline_compaction_seen.clear();
         }
         let slot = &self.slots[slot_index];
         let count = slot.messages.len();
@@ -183,7 +184,24 @@ impl App {
         // Printed with tools open, since ctrl+o can't open them in the scrollback later.
         let flags = Flags { tools_open: true, inline: true, ..self.flags };
         let mut rows = self.rewound.take().map(|text| render::note(&text, width, &mut self.tex)).unwrap_or_default();
+        for (note_slot, before, header, summary) in std::mem::take(&mut self.inline_notes) {
+            if note_slot != slot_index {
+                continue;
+            }
+            let text = if summary.is_empty() || !self.inline_compaction_seen.insert((before, summary.clone())) {
+                header
+            } else {
+                format!("{header}\n{summary}")
+            };
+            rows.extend(render::report(&text, width, &mut self.tex));
+        }
         for index in from..to {
+            if let Some(AgentMessage::CompactionSummary(summary)) = self.slots[slot_index].messages.get(index) {
+                let body = summary.summary.trim();
+                if !body.is_empty() && !self.inline_compaction_seen.insert((summary.tokens_before, body.to_string())) {
+                    continue;
+                }
+            }
             rows.extend(self.unprinted(slot_index, index, width, flags));
         }
         self.printed.1 = to;
@@ -220,7 +238,7 @@ impl App {
         if (before.1, before.2) == (0, 0) {
             rows.extend(super::model_row(&slot.messages, Some(model.clone())));
         }
-        rows.extend(render::assistant(&done, None, &slot.tools, Flags { voice: crate::voice::is_voice_turn(&slot.messages), ..flags }, self.frame, width, &mut self.tex));
+        rows.extend(render::assistant(&done, None, &slot.tools, flags, self.frame, width, &mut self.tex));
         self.streamed = (*started, part, at, sum);
         rows
     }
@@ -230,7 +248,7 @@ impl App {
     pub(super) fn streaming(&mut self, slot_index: usize, width: u16) -> Option<Rows> {
         let slot = &self.slots[slot_index];
         let parts = slot.partial.as_ref()?;
-        let flags = Flags { voice: crate::voice::is_voice_turn(&slot.messages), ..self.flags };
+        let flags = self.flags;
         if !self.inline {
             return Some(render::assistant(parts, None, &slot.tools, flags, self.frame, width, &mut self.tex));
         }
@@ -242,9 +260,8 @@ impl App {
     }
 
     // A message's rows, less what of it --single printed while it streamed.
-    pub(super) fn unprinted(&mut self, slot_index: usize, index: usize, width: u16, mut flags: Flags) -> Rows {
+    pub(super) fn unprinted(&mut self, slot_index: usize, index: usize, width: u16, flags: Flags) -> Rows {
         let slot = &self.slots[slot_index];
-        flags.voice = crate::voice::is_voice_turn(&slot.messages[..index]);
         match &slot.messages[index] {
             AgentMessage::Assistant(reply) if self.inline && reply.timestamp == self.streamed.0 => {
                 let ended = Some((&reply.stop_reason, reply.error_message.as_deref()));

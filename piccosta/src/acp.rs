@@ -275,7 +275,6 @@ async fn serve(args: crate::cli::Args) -> Result<ExitCode, String> {
     // Each runtime ends as its commands' channel goes.
     let tasks: Vec<_> = acp.sessions.drain().map(|(_, live)| live.task).collect();
     let _ = tokio::time::timeout(STOP_WAIT, futures_util::future::join_all(tasks)).await;
-    crate::voice::shutdown(false).await;
     crate::provider::shutdown().await;
     Ok(ExitCode::from(code))
 }
@@ -814,7 +813,7 @@ impl Acp {
         agent.session.persist_now().map_err(|error| Failure(INTERNAL_ERROR, format!("could not write the session: {error}"), None))?;
         let first_mode = if self.args.yolo { Mode::Auto } else { Mode::Ask };
         let (mode, always) = (Rc::new(Cell::new(first_mode)), Rc::new(RefCell::new(HashSet::new())));
-        agent.set_gate(gate(self.inputs.clone(), id.clone(), serial, mode.clone(), always.clone()));
+        agent.set_gate(gate(self.inputs.clone(), id.clone(), serial, mode.clone(), always.clone()), false);
         agent.set_elicitation_support(self.elicitation);
         let (inputs, session) = (self.inputs.clone(), id.clone());
         agent.set_interaction(Arc::new(move |request| {
@@ -837,7 +836,7 @@ impl Acp {
         runs.lock().unwrap().handle = agent.handle();
         let reports = (self.inputs.clone(), id.clone());
         let finishes = runs.clone();
-        let (commands, task) = crate::runtime::spawn(host.clone(), agent, shared.clone(), false, false, move |done| {
+        let (commands, task, _) = crate::runtime::spawn(host.clone(), agent, shared.clone(), false, false, move |done| {
             // sent counts frontend commands only, not notices or commands from the socket.
             if done.frontend { finishes.lock().unwrap().finished += 1; }
             let _ = reports.0.send(Input::Done(reports.1.clone(), serial, Box::new(done)));
@@ -1111,6 +1110,7 @@ fn replay(session: &str, from: &Session, cwd: &Path, terminals: bool) {
             AgentMessage::Assistant(assistant) => {
                 for block in &assistant.content {
                     match block {
+                        Content::Thinking { thinking, update: Some(true), .. } if !thinking.is_empty() => chunk("agent_message_chunk", thinking),
                         Content::Thinking { thinking, .. } if !thinking.is_empty() => chunk("agent_thought_chunk", thinking),
                         Content::Text { text, .. } if !text.is_empty() => chunk("agent_message_chunk", text),
                         Content::ToolCall { id: call_id, name, arguments, .. } => {

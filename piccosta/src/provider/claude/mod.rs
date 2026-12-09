@@ -45,8 +45,8 @@
 //                                  close fences (default the SDK shutdown grace, 9 s). Timeout
 //                                  fails the turn; a started worker keeps ownership until it ends.
 //   CLAUDE_BRIDGE_HOLD_MAX, holdMax         how many such queries may wait at once in this piccosta
-//                                  process (default HOLD_MAX); past it the one with the smallest
-//                                  context closes, never a manager's
+//                                  process, which for the session host is the machine (default
+//                                  HOLD_MAX); past it the one with the smallest context closes
 //   CLAUDE_BRIDGE_STRICT_MCP, strictMcp     off: let Claude Code load MCP servers from
 //                                  ~/.claude.json and .mcp.json
 //   CLAUDE_BRIDGE_LONG_CONTEXT_EXTRA_USAGE, longContextExtraUsage;
@@ -95,12 +95,6 @@ pub(crate) fn deletion_lock(file: &Path) -> std::io::Result<std::fs::File> {
 }
 const MCP_SERVER: &str = "custom-tools";
 pub const MCP_TOOL_PREFIX: &str = "mcp__custom-tools__";
-// Claude Code keeps a tool result over 50,000 characters out of the conversation (a preview and a
-// file path instead) unless the tool raises that ceiling, up to 500,000. pi cuts read and bash at
-// 50 KB, so every tool declares the maximum and pi's results arrive whole (2.1.300's tool-result
-// store, read in the binary; 2.1.316 against a stand-in API: a 51,341-character result arrives whole).
-// Past the ceiling the model gets a 2,000-character preview and a path to the rest.
-const MCP_RESULT_MAX_CHARS: u64 = 500_000;
 // The file a resumed query reads pi's prompt from, in the session's own dir (deleted with it).
 const SYSTEM_PROMPT_FILE: &str = "system-prompt.md";
 // Every model is asked for with [1m], at 1M. An account not entitled to that gets every such turn
@@ -112,6 +106,12 @@ const LONG_CONTEXT_REFUSALS: [&str; 3] = ["Extra usage is required for long cont
 const REFUSED_1M_FILE: &str = "claude-bridge-200k.json";
 const ONE_M: u64 = 1_000_000;
 const TWO_HUNDRED_K: u64 = 200_000;
+// An overflow says the model serves only 200K when the refused request held less than this: halfway
+// between the two windows Claude Code serves. A model held to 200K overflows soon past 200K; a
+// session that filled 1M overflows near 977K (costa-fabric's, 2026-11-20, at 972,871 tokens read,
+// was taken for a refusal and pinned every Opus 5.5 session to 200K). Halfway leaves the estimate
+// room to be off by a lot either way.
+const SHORT_OF_1M: u64 = (TWO_HUNDRED_K + ONE_M) / 2;
 // Models Claude Code won't run with thinking off: given --thinking=disabled it still asks for
 // adaptive thinking at its default effort (2.1.300 and 2.1.312 against a local mock API,
 // 2026-10-29; the 4.5 models do send thinking disabled). The catalog fetched that day lets them
@@ -182,11 +182,11 @@ const API_KEY_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 // How many answered queries may wait at once. Each is an idle Claude Code process of about 200 MB
 // RSS (2.1.316, measured 2026-11-02), so four is under 1 GB: enough to keep the caches of the few
 // sessions one person switches between warm, small enough not to matter on an ordinary laptop. A
-// machine with more to spare raises it. Counted in this piccosta process only: another piccosta's
-// waiting queries are its own.
+// machine with more to spare raises it. Counted in this piccosta process only: the session host
+// runs every session of its machine (service.rs), so there it's the machine's count.
 const HOLD_MAX: usize = 4;
 // The last Claude Code release the bridge was checked against: CHILD_ENV, RESUME_ENV and
-// MCP_RESULT_MAX_CHARS were read in this binary. A newer one gets a notice, since any of them
+// mcp::RESULT_MAX_CHARS were read in this binary. A newer one gets a notice, since any of them
 // could have been renamed.
 const VERIFIED_VERSION: &str = "2.1.322";
 // How long `claude auth status` or `claude --version` gets before it's killed and taken as no
@@ -372,8 +372,17 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 // --- Models ---
 
-// The models Claude Code refused 1M context for, as REFUSED_1M_FILE kept them, read once per process.
-static REFUSED_1M: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(read_refused_1m()));
+// The models refused 1M for this process only: with extra usage on, a refusal is its spending limit,
+// which lasts until piccosta restarts. The ones refused for good live in REFUSED_1M_FILE, read on
+// every lookup (it's a few bytes) so that one process keeping a model, or anyone clearing the file,
+// reaches every running process at its next turn; read once per process, a wrong entry stayed in a
+// TUI's sessions after the file was cleared (2026-11-20).
+static REFUSED_1M_HERE: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+
+// Input: a model id. Output: whether it runs at 200K because Claude Code refused it 1M.
+fn refused_1m(id: &str) -> bool {
+    lock(&REFUSED_1M_HERE).contains(id) || read_refused_1m().contains(id)
+}
 
 fn refused_1m_path() -> PathBuf {
     crate::config::agent_dir().join(crate::model::LISTS_DIR).join(REFUSED_1M_FILE)
@@ -383,11 +392,10 @@ fn read_refused_1m() -> HashSet<String> {
     std::fs::read_to_string(refused_1m_path()).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
 }
 
-// Keep a model as refused 1M, with what another piccosta process kept meanwhile.
+// Keep a model as refused 1M in the file, with what other piccosta processes kept there.
 fn refuse_1m(id: &str) {
-    let mut refused = lock(&REFUSED_1M);
+    let mut refused = read_refused_1m();
     refused.insert(id.to_string());
-    refused.extend(read_refused_1m());
     let _ = crate::platform::private_dir(&crate::config::agent_dir().join(crate::model::LISTS_DIR));
     if let Err(error) = crate::auth::write_private_json(&refused_1m_path(), &json!(refused.iter().collect::<std::collections::BTreeSet<_>>())) {
         debug(&format!("couldn't keep {id} as refused 1M: {error}"));
@@ -395,7 +403,7 @@ fn refuse_1m(id: &str) {
 }
 
 // Input: a model id. Output: the id Claude Code is asked for and the window it serves. 1M needs the
-// [1m] suffix, given unless Claude Code refused it (REFUSED_1M) or the user pinned the model to
+// [1m] suffix, given unless Claude Code refused it (refused_1m) or the user pinned the model to
 // 200K; opus-4-6 and sonnet-4-6 bill 1M as extra usage, so they get it only where that's asked for
 // (opus-4-6 also on Max, where it's in the plan).
 fn runtime_model(id: &str) -> (String, u64) {
@@ -405,7 +413,7 @@ fn runtime_model(id: &str) -> (String, u64) {
         "claude-sonnet-4-6" => !settings.extra_usage,
         _ => false,
     };
-    if !billed && !settings.force_200k.iter().any(|forced| forced == id) && !lock(&REFUSED_1M).contains(id) {
+    if !billed && !settings.force_200k.iter().any(|forced| forced == id) && !refused_1m(id) {
         (format!("{id}[1m]"), ONE_M)
     } else {
         (id.to_string(), TWO_HUNDRED_K)
@@ -561,7 +569,7 @@ fn spawn(args: &[String], cwd: &str, resumes_turn: bool) -> Result<Child, String
 
 // The pipes and process ownership are shared with ACP; Claude's environment and handshake aren't.
 fn start(command: std::process::Command) -> Result<Child, String> {
-    Child::start(command).map_err(|error| format!("Claude Code could not be started ({}): {error}", SETTINGS.claude))
+    Child::start(command, false).map_err(|error| format!("Claude Code could not be started ({}): {error}", SETTINGS.claude))
 }
 
 // A failure with the child's stderr after it, when it wrote any.
@@ -610,23 +618,13 @@ fn base_args(thinking_off: bool, effort: Option<&str>) -> Vec<String> {
     args
 }
 
-// The tools as an MCP tools/list result lists them, pi's schemas served verbatim.
-fn manifest(tools: &[ToolDefinition]) -> Value {
-    tools.iter().map(|tool| json!({"name": tool.name, "description": tool.description, "inputSchema": tool.parameters,
-        "_meta": {"anthropic/maxResultSizeChars": MCP_RESULT_MAX_CHARS}})).collect()
-}
-
-fn initialize_result() -> Value {
-    json!({"protocolVersion": "2025-11-25", "capabilities": {"tools": {"listChanged": true}}, "serverInfo": {"name": MCP_SERVER, "version": "1.0.0"}})
-}
-
 // The control request a session opens with: pi's prompt in place of Claude Code's, and our MCP
 // server with its handshake already answered, so Claude Code needs no round trip for it.
 fn initialize(system_prompt: &str, tools: &[ToolDefinition]) -> Value {
     let mut request = json!({"subtype": "initialize"});
     if !tools.is_empty() {
         let mut manifests = Map::new();
-        manifests.insert(MCP_SERVER.into(), json!({"initializeResult": initialize_result(), "toolsListResult": {"tools": manifest(tools)}}));
+        manifests.insert(MCP_SERVER.into(), json!({"initializeResult": crate::mcp::initialize_result(MCP_SERVER), "toolsListResult": {"tools": crate::mcp::manifest(tools)}}));
         request["sdkMcpServers"] = json!([MCP_SERVER]);
         request["sdkMcpServerManifests"] = Value::Object(manifests);
     }
@@ -766,9 +764,8 @@ struct State {
     // waiting query does for its message.
     stopped: bool,
     // For the cap on waiting queries: what closing it would write again (the context it holds, in
-    // tokens), and whether it's a manager's, which is never closed.
+    // tokens).
     context: u64,
-    manager: bool,
     kept_base: (Vec<String>, Vec<String>),
     // Bound to this query's attachment, never looked up again by a late worker after close.
     kept: Option<history::Handle>,
@@ -779,6 +776,7 @@ struct State {
 
 struct Live {
     id: u64,
+    process: Option<crate::proc::Process>,
     state: Arc<Mutex<State>>,
     commands: mpsc::UnboundedSender<Command>,
 }
@@ -837,13 +835,11 @@ pub struct Handed {
     #[serde(default)]
     cost_supplied: bool,
     // Fast mode as the session last asked for it and as Claude Code last took it (/fast), a
-    // refusal's line the session hasn't shown yet, and whether it's a manager's (State).
+    // refusal's line the session hasn't shown yet.
     #[serde(default)]
     fast: (bool, bool),
     #[serde(default)]
     notice: Option<String>,
-    #[serde(default)]
-    manager: bool,
     // Earlier queries were started without transcript-write acknowledgements.
     #[serde(default)]
     session_mirror: bool,
@@ -898,7 +894,7 @@ pub fn adopt(handed: Vec<Handed>) {
             lock(&NOTES).insert(query.key.clone(), notice);
         }
         let state = Arc::new(Mutex::new(State { shape: query.shape.clone(), prints: query.prints, pending: None, waiting: true, stopped: false,
-            context: context(&query.requests), manager: query.manager, kept_base: Default::default(), kept: None, ownership: None, fast: query.fast.0 }));
+            context: context(&query.requests), kept_base: Default::default(), kept: None, ownership: None, fast: query.fast.0 }));
         let (commands, inbox) = mpsc::unbounded_channel();
         let id = NEXT_QUERY.fetch_add(1, Ordering::Relaxed);
         let mut adopted = Query::new(id, &query.key, query.model, &[], child, inbox, state.clone(), query.project_path, &query.cwd, query.shape, query.written);
@@ -906,7 +902,8 @@ pub fn adopt(handed: Vec<Handed>) {
         (adopted.cost_seen, adopted.pending_turns, adopted.requests) = (query.cost_seen, query.pending_turns, query.requests);
         adopted.model.cost.supplied = query.cost_supplied;
         adopted.hold_until = query.hold_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
-        lock(&LIVE).insert(history::query_key(&query.key, &adopted.shape), Live { id, state, commands });
+        let process = crate::proc::Process::open(adopted.child.pid as i32);
+        lock(&LIVE).insert(history::query_key(&query.key, &adopted.shape), Live { id, process, state, commands });
         QUERIES.fetch_add(1, Ordering::SeqCst);
         tokio::spawn(adopted.run(Vec::new()));
     }
@@ -966,10 +963,13 @@ pub fn end_run(session_id: &str) {
 
 // A pi session closed, deleted or replaced: its query, waiting or not, ends now rather than when
 // its cache lapses.
-pub async fn close(session_id: &str) -> Result<(), String> {
+pub async fn close(session_id: &str, explicit: bool) -> Result<(), String> {
     lock(&LIVE).retain(|(session, _), live| {
         if session == session_id {
             let _ = live.commands.send(Command::Discard("the session was closed".into()));
+            // A query blocked writing to Claude Code cannot read Discard. On an explicit stop the
+            // turn has already had its chance to settle; end the exact child this query started.
+            if explicit && let Some(process) = &live.process { process.signal(crate::proc::KILL); }
         }
         session != session_id
     });
@@ -986,20 +986,18 @@ pub fn waiting(session_id: &str) -> bool {
 }
 
 // Keep the waiting queries within CLAUDE_BRIDGE_HOLD_MAX, as each starts waiting, once its context
-// is known. The ones with the smallest context close first, the one just waiting too, since their
-// rewrites write the least again. A manager's never closes: it's the standing session its lanes
-// and schedules message.
+// is known: on a machine whose session host runs every session, that's the machine's bound on
+// idle Claude Code processes. The ones with the smallest context close first, the one just waiting
+// too, since their rewrites write the least again.
 fn make_room() {
     let mut all = lock(&LIVE);
-    let mut waiting: Vec<(u64, QueryKey, bool)> = all.iter().filter_map(|(key, live)| {
+    let mut waiting: Vec<(u64, QueryKey)> = all.iter().filter_map(|(key, live)| {
         let state = lock(&live.state);
-        (state.waiting || state.stopped).then(|| (state.context, key.clone(), state.manager))
+        (state.waiting || state.stopped).then(|| (state.context, key.clone()))
     }).collect();
-    // Managers don't count toward the limit, so other sessions keep their hold however many wait.
-    waiting.retain(|(.., manager)| !manager);
     let over = waiting.len().saturating_sub(SETTINGS.hold_max);
     waiting.sort();
-    for (_, key, _) in waiting.into_iter().take(over) {
+    for (_, key) in waiting.into_iter().take(over) {
         if let Some(live) = all.remove(&key) {
             let_go(live, &format!("more than {} queries waiting (claudeBridge.holdMax)", SETTINGS.hold_max));
         }
@@ -1016,15 +1014,17 @@ pub async fn stream(request: &Request<'_>, events: &mpsc::UnboundedSender<Stream
     let mut answer = stream_as(request, events, &cli_model).await;
     // A refused 1M is that model's last: kept as 200K, and this same turn asked again bare. The
     // refusal streamed nothing to pi (assistant keeps Claude Code's report off the stream). A model
-    // that quietly serves only 200K says so as an overflow well short of 1M, which counts the same.
+    // that quietly serves only 200K says so as an overflow well short of 1M, which counts the same;
+    // an overflow of a request near 1M is the 1M window filling up, which compaction handles.
     let refused = |answer: &AssistantMessage| answer.error_message.as_deref().is_some_and(|error| LONG_CONTEXT_REFUSALS.iter().any(|refusal| error.contains(refusal)));
     let short = |answer: &AssistantMessage| crate::retry::is_context_overflow(answer, 0)
+        && super::estimate::context_estimate(request.messages) < SHORT_OF_1M
         && !answer.error_message.as_deref().is_some_and(|error| ["1000000", "1,000,000", "1M"].iter().any(|million| error.contains(million)));
     if (refused(&answer) || short(&answer)) && cli_model != *id {
         debug(&format!("Claude Code refused 1M context for {id}; asking for it bare at 200K from now on"));
         // With extra usage on, a refusal is its spending limit, not the plan: this process stays at
         // 200K (no flip back each turn), and the next start asks for 1M again.
-        let kept = if SETTINGS.extra_usage { lock(&REFUSED_1M).insert(id.to_string()); "until piccosta restarts".to_string() } else { refuse_1m(id); format!("from now on (kept in {})", refused_1m_path().display()) };
+        let kept = if SETTINGS.extra_usage { lock(&REFUSED_1M_HERE).insert(id.to_string()); "until piccosta restarts".to_string() } else { refuse_1m(id); format!("from now on (kept in {})", refused_1m_path().display()) };
         if let Some(session) = request.session_id {
             lock(&NOTES).insert(session.to_string(), format!("Claude Code refused 1M context for {id} on this account, so it runs at 200K {kept}"));
         }
@@ -1080,7 +1080,7 @@ async fn stream_as(request: &Request<'_>, events: &mpsc::UnboundedSender<StreamE
     loop {
         let (reply, answer) = oneshot::channel();
         let turn = Turn { events: events.clone(), reply, cancel: request.cancel.clone() };
-        let (reason, turn) = match deliver(&key, &messages, &prints, &shape, fast, request.manager, forced.take(), turn, &request.ownership) {
+        let (reason, turn) = match deliver(&key, &messages, &prints, &shape, fast, forced.take(), turn, &request.ownership) {
             Ok(()) => match answer.await {
                 Ok(message) => {
                     if let Some(prints) = before && let Some(live) = lock(&LIVE).get(&history::query_key(&key, &shape)) {
@@ -1099,7 +1099,7 @@ async fn stream_as(request: &Request<'_>, events: &mpsc::UnboundedSender<StreamE
         debug(&format!("sync: rewrite, {reason} (session {key})"));
         lock(&REWRITES).insert(key.clone(), reason.clone());
         let start = Start { key: &key, model, cli_model, effort: effort.as_deref(), thinking_off, fast, system_prompt: &system_prompt,
-            tools: &tools, messages: &messages, prints: &prints, shape: &shape, cwd: &cwd, manager: request.manager, ownership: &request.ownership };
+            tools: &tools, messages: &messages, prints: &prints, shape: &shape, cwd: &cwd, ownership: &request.ownership };
         if let Err(error) = start_query(start, turn).await {
             return failed(model, if request.cancel.is_cancelled() { StopReason::Aborted } else { StopReason::Error }, &error);
         }
@@ -1136,7 +1136,7 @@ fn fold_into_results(messages: impl Iterator<Item = Message>) -> Vec<Message> {
 // the sync check allows it. Output: Ok once they're sent (the next turn streams into `turn`), else
 // the rewrite reason and the turn back; the live query, if any, is discarded then.
 #[allow(clippy::too_many_arguments)]
-fn deliver(key: &str, messages: &[Message], prints: &[String], shape: &Shape, fast: bool, manager: bool, forced: Option<String>, turn: Turn, ownership: &Option<std::sync::Weak<crate::runtime::Ownership>>) -> Result<(), (String, Turn)> {
+fn deliver(key: &str, messages: &[Message], prints: &[String], shape: &Shape, fast: bool, forced: Option<String>, turn: Turn, ownership: &Option<std::sync::Weak<crate::runtime::Ownership>>) -> Result<(), (String, Turn)> {
     let query_key = history::query_key(key, shape);
     let (mut live, mut unfolded) = (lock(&LIVE), None);
     let decision = match (forced, live.get(&query_key)) {
@@ -1161,10 +1161,10 @@ fn deliver(key: &str, messages: &[Message], prints: &[String], shape: &Shape, fa
     // parked one, the results of the calls it's parked on.
     let mut state = lock(&entry.state);
     // Fast mode is a request field, not part of the prompt, so a running query takes it as it is.
-    // Whether it's a manager's, from the session each turn (a query adopted from an older piccosta lacks it).
-    state.manager = manager;
     if state.kept.is_none() { state.kept = history::handle(key); }
-    if state.ownership.is_none() { state.ownership = ownership.clone(); }
+    // A runtime let go of the session while this waited (service.rs releases idle ones): the next
+    // runtime's lease is the one its saves hold from now on.
+    if state.ownership.as_ref().is_none_or(|lease| crate::runtime::Ownership::retain(lease).is_err()) { state.ownership = ownership.clone(); }
     if state.fast != fast {
         state.fast = fast;
         let _ = entry.commands.send(Command::Fast(fast));
@@ -1178,17 +1178,7 @@ fn deliver(key: &str, messages: &[Message], prints: &[String], shape: &Shape, fa
         Command::Prompt(content, turn)
     } else {
         let results = messages[start..].iter().filter_map(|message| match message {
-            Message::ToolResult(result) => {
-                let mut content: Vec<Value> = result.content.iter().filter_map(|block| match block {
-                    Content::Text { text, .. } if !text.is_empty() => Some(json!({"type": "text", "text": text})),
-                    Content::Image { data, mime_type } if !data.is_empty() && !mime_type.is_empty() => Some(json!({"type": "image", "data": data, "mimeType": mime_type})),
-                    _ => None,
-                }).collect();
-                if content.is_empty() {
-                    content.push(json!({"type": "text", "text": if result.is_error { history::EMPTY_ERROR_RESULT } else { "" }}));
-                }
-                Some((result.tool_call_id.clone(), json!({"content": content, "isError": result.is_error})))
-            }
+            Message::ToolResult(result) => Some((result.tool_call_id.clone(), crate::mcp::result(&result.content, result.is_error))),
             _ => None,
         }).collect();
         debug(&format!("sync: deliver to the parked query (session {key}, {} messages)", prints.len()));
@@ -1228,7 +1218,6 @@ struct Start<'a> {
     prints: &'a [String],
     shape: &'a Shape,
     cwd: &'a str,
-    manager: bool,
     ownership: &'a Option<std::sync::Weak<crate::runtime::Ownership>>,
 }
 
@@ -1271,10 +1260,12 @@ async fn start_query(start: Start<'_>, turn: Turn) -> Result<(), String> {
     if SETTINGS.strict_mcp {
         args.push("--strict-mcp-config".into());
     }
-    // Some models default to omitted thinking text; summarized makes thinking_delta events arrive.
-    if start.effort.is_some() {
-        args.extend(["--thinking-display", "summarized"].map(String::from));
-    }
+    // No --thinking-display: left unset, Claude Code asks the API for display "updates" (its
+    // connector_text mode, 2.1.326, read in the binary), so the notes Opus 5.5 and later models
+    // write to the user before a tool call come back word for word, in thinking blocks, while
+    // their reasoning stays hidden. "summarized" returned those notes rewritten and mixed into
+    // reasoning summaries, which is how a whole plan written before a tool call became a
+    // one-line summary the user never saw (2026-11-21).
     // Fast mode (/fast) is one more flag setting, put in before the closing brace.
     let settings = if start.fast { PROVIDER_SETTINGS.replace('}', r#","fastMode":true}"#) } else { PROVIDER_SETTINGS.into() };
     args.extend(["--settings".into(), settings]);
@@ -1297,12 +1288,13 @@ async fn start_query(start: Start<'_>, turn: Turn) -> Result<(), String> {
         opening.push(json!({"type": "user", "message": {"role": "user", "content": prompt}, "parent_tool_use_id": null}));
     }
     let state = Arc::new(Mutex::new(State { shape: start.shape.clone(), prints: start.prints.to_vec(), pending: None, waiting: false, stopped: false,
-        context: 0, manager: start.manager, kept_base: kept_base(&visible), kept: history::handle(start.key), ownership: start.ownership.clone(), fast: start.fast }));
+        context: 0, kept_base: kept_base(&visible), kept: history::handle(start.key), ownership: start.ownership.clone(), fast: start.fast }));
     let (commands, inbox) = mpsc::unbounded_channel();
     let id = NEXT_QUERY.fetch_add(1, Ordering::Relaxed);
     let mut query = Query::new(id, start.key, start.model.clone(), start.tools, child, inbox, state.clone(), project_path, start.cwd, start.shape.clone(), written.map(history::ResumeFile::take));
     query.turn = Some(turn);
-    lock(&LIVE).insert(history::query_key(start.key, start.shape), Live { id, state, commands });
+    let process = crate::proc::Process::open(query.child.pid as i32);
+    lock(&LIVE).insert(history::query_key(start.key, start.shape), Live { id, process, state, commands });
     QUERIES.fetch_add(1, Ordering::SeqCst);
     tokio::spawn(query.run(opening));
     Ok(())
@@ -1403,7 +1395,7 @@ impl Query {
         project_path: String, cwd: &str, shape: Shape, written: Option<String>) -> Query {
         let (out, fast) = (new_output(&model, PROVIDER), lock(&state).fast);
         let writer = crate::proc::start(child.pid as i32).map(|start| (id, child.pid, start));
-        Query { id, writer, key: key.to_string(), out, model, tools: tools.iter().map(|tool| tool.name.clone()).collect(), manifest: manifest(tools), child, inbox, state,
+        Query { id, writer, key: key.to_string(), out, model, tools: tools.iter().map(|tool| tool.name.clone()).collect(), manifest: crate::mcp::manifest(tools), child, inbox, state,
             project_path, cwd: cwd.to_string(), shape, written, cc_session: None, turn: None, open: Vec::new(), partial: Vec::new(), started: false,
             saw_stream_event: false, saw_tool_call: false, stream_id: None, stream_open: false, stream_delta: false, stream_start: 0, fallback_id: None,
             requests: Vec::new(), turn_requests: HashMap::new(), tool_ids: Vec::new(), handed: HashSet::new(), saved_calls: HashSet::new(), parked: HashMap::new(), queued: HashMap::new(),
@@ -1590,7 +1582,7 @@ impl Query {
             cwd: self.cwd.clone(), written: self.written.clone(), cc_session: self.cc_session.clone(),
             hold_ms: self.hold_until.map(|until| until.saturating_duration_since(Instant::now()).as_millis() as u64), cost_seen: self.cost_seen,
             pending_turns: self.pending_turns, requests: self.requests.clone(), stderr: lock(&self.child.stderr).clone(),
-            cost_supplied: self.model.cost.supplied, fast: (state.fast, self.fast), notice: lock(&NOTES).remove(&self.key), manager: state.manager, session_mirror: true })
+            cost_supplied: self.model.cost.supplied, fast: (state.fast, self.fast), notice: lock(&NOTES).remove(&self.key), session_mirror: true })
     }
 
     #[cfg(windows)]
@@ -1606,6 +1598,13 @@ impl Query {
         }
         if !live.contains_key(&key) {
             lock(&ENDED).insert(key, why.to_string());
+        }
+        // The last query of a session whose runtime already let go of it (released while idle):
+        // nothing will close the session's kept records now, so they go with it.
+        let released = lock(&self.state).ownership.as_ref().is_some_and(|lease| crate::runtime::Ownership::retain(lease).is_err());
+        if released && !live.keys().any(|(session, _)| *session == self.key) {
+            let session = self.key.clone();
+            tokio::spawn(async move { let _ = history::close(&session).await; });
         }
     }
 
@@ -1801,7 +1800,7 @@ impl Query {
         let rpc = &request["message"];
         let rpc_id = rpc.get("id").cloned().unwrap_or(json!(0));
         let result = match rpc["method"].as_str().unwrap_or_default() {
-            "initialize" => Ok(initialize_result()),
+            "initialize" => Ok(crate::mcp::initialize_result(MCP_SERVER)),
             "tools/list" => Ok(json!({"tools": self.manifest})),
             "tools/call" => {
                 let name = rpc["params"]["name"].as_str().unwrap_or_default().to_string();
@@ -2088,7 +2087,7 @@ impl Query {
                         self.emit(StreamEvent::TextStart { index });
                     }
                     Some("thinking") => {
-                        let index = self.push(Content::Thinking { thinking: String::new(), thinking_signature: Some(String::new()), redacted: None }, stream_index);
+                        let index = self.push(Content::Thinking { thinking: String::new(), thinking_signature: Some(String::new()), redacted: None, update: None }, stream_index);
                         self.emit(StreamEvent::ThinkingStart { index });
                     }
                     Some("tool_use") => {
@@ -2134,7 +2133,12 @@ impl Query {
                 self.open[index] = None;
                 let event = match &mut self.out.content[index] {
                     Content::Text { text, .. } => StreamEvent::TextEnd { index, content: text.clone() },
-                    Content::Thinking { thinking, .. } => StreamEvent::ThinkingEnd { index, content: thinking.clone() },
+                    // At the display Claude Code asks for (start), reasoning comes back empty, so a
+                    // thinking block with text in it is a note to the user.
+                    Content::Thinking { thinking, update, .. } => {
+                        *update = (!thinking.trim().is_empty()).then_some(true);
+                        StreamEvent::ThinkingEnd { index, content: thinking.clone() }
+                    }
                     // The final arguments parse strictly: a call whose JSON doesn't parse runs with
                     // none and the error goes back to the model, not with the prefix that parsed.
                     // No deltas at all means the block's start held the whole input.
@@ -2212,7 +2216,8 @@ impl Query {
                     self.ensure_started();
                     let thinking = block["thinking"].as_str().unwrap_or_default().to_string();
                     let signature = block["signature"].as_str().unwrap_or_default().to_string();
-                    let index = self.push(Content::Thinking { thinking: thinking.clone(), thinking_signature: Some(signature), redacted: None }, None);
+                    let update = (!thinking.trim().is_empty()).then_some(true);
+                    let index = self.push(Content::Thinking { thinking: thinking.clone(), thinking_signature: Some(signature), redacted: None, update }, None);
                     self.emit(StreamEvent::ThinkingStart { index });
                     if !thinking.is_empty() {
                         self.emit(StreamEvent::ThinkingDelta { index, delta: thinking.clone() });

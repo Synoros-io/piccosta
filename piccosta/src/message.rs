@@ -44,6 +44,12 @@ pub enum Content {
         // True when a safety filter withheld the text; the payload is in the signature only.
         #[serde(skip_serializing_if = "Option::is_none")]
         redacted: Option<bool>,
+        // True when the text is a progress update: what the model wrote to the user before a tool
+        // call, which Claude Opus 5.5 and later return as a thinking block (the API's display
+        // "updates"). It's shown and passed on as text, and sent back to Claude as the thinking
+        // block it came as, since the API rejects edited thinking inside a tool loop.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        update: Option<bool>,
     },
     Image {
         // Base64 image bytes and their type, e.g. "image/png".
@@ -287,8 +293,10 @@ pub enum InputOrigin {
 }
 
 impl InputOrigin {
-    // Only the TUI's keyboard handler can establish human ingress. Environment variables and
-    // externally driven frontends say how input arrived, not who wrote it.
+    // Only a keyboard handler can establish human ingress: the TUI's here, or the TUI's or the
+    // desktop's composer on another attachment, which says so on its send (attach.rs `typed`, with
+    // what that claim is worth). Environment variables and externally driven frontends say how
+    // input arrived, not who wrote it.
     pub fn keyboard() -> Self { Self::Human { interface: "tui".into() } }
     pub fn frontend(interface: &str) -> Self { Self::Frontend { interface: interface.into() } }
     pub fn cli(interface: &str) -> Self { Self::Cli { interface: interface.into() } }
@@ -330,6 +338,24 @@ pub struct UserMessage {
     pub timer: Option<UserTimer>,
     #[serde(default, skip_serializing_if = "InputOrigin::is_unknown")]
     pub origin: InputOrigin,
+    // Per-delivery identity for ACP live-steering deduplication across crashes: set to
+    // `"<queue_id>:<offset>"` for queued deliveries and a fresh UUID for in-memory steers so an
+    // unjournaled steer can never suppress a brand-new post-crash prompt with identical text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steer_id: Option<String>,
+    // Ephemeral projection tag (never serialized to JSONL or wire): true only when `harness_message`
+    // projected a genuine `InputOrigin::Harness` notice, so ACP never infers notice provenance from
+    // user-controlled text.
+    #[serde(skip)]
+    pub(crate) harness_notice: bool,
+    // Ephemeral projection tag (never serialized to JSONL or wire): true only when `harness_message`
+    // wrapped an `AgentMessage::Custom` (such as a queued job report) in a timestamped
+    // `<piccosta-notice ... at="...">` envelope. Unlike `AgentMessage::User` notices (check-ins,
+    // lane reports, agent messages), whose `user.timestamp` is preserved verbatim in
+    // `SessionEntry::Message`, `SessionEntry::CustomMessage` rewrites the timestamp to commit time
+    // (`base.timestamp`), which changes its pre-upgrade legacy content hash.
+    #[serde(skip)]
+    pub(crate) rewritable_notice_envelope: bool,
 }
 
 impl UserMessage {
@@ -338,7 +364,7 @@ impl UserMessage {
     pub fn new(text: &str, images: Vec<Content>, origin: InputOrigin) -> Self {
         let mut blocks = vec![Content::text(text)];
         blocks.extend(images);
-        Self { content: TextOrBlocks::Blocks(blocks), timestamp: crate::clock::now_ms(), timer: None, origin, voice: None }
+        Self { content: TextOrBlocks::Blocks(blocks), timestamp: crate::clock::now_ms(), timer: None, origin, voice: None, steer_id: None, harness_notice: false, rewritable_notice_envelope: false }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -346,6 +372,19 @@ impl UserMessage {
             TextOrBlocks::Text(text) => text.is_empty(),
             TextOrBlocks::Blocks(blocks) => blocks.iter().all(|block| matches!(block, Content::Text { text, .. } if text.is_empty())),
         }
+    }
+
+    // Whether this input is news for the model (a lane's report, a job's end, a check-in) rather
+    // than the person's words. New inputs carry their source; the old text convention, a first
+    // line "[<ISO time>, <what>]" not marked as from the user, is only a fallback for inputs saved
+    // without one, so a person quoting a check-in still reads as a person.
+    pub fn is_notice(&self) -> bool {
+        let legacy_news = || {
+            let text = self.content.text();
+            let Some((stamp, what)) = text.strip_prefix('[').and_then(|rest| rest.split_once(", ")) else { return false };
+            stamp.len() >= 16 && stamp.as_bytes()[4] == b'-' && stamp.as_bytes()[10] == b'T' && !what.starts_with("from the user")
+        };
+        self.origin.is_notice() || self.origin.is_unknown() && legacy_news()
     }
 }
 
@@ -390,6 +429,11 @@ pub struct AssistantMessage {
         default
     )]
     pub duration_ms: Option<f64>,
+    // Ephemeral projection tag (never serialized to JSONL or wire): true when a later compaction
+    // or earlier-target ContextEdit altered this assistant message's preceding prefix, so
+    // prefix-bound provider thinking signatures (Anthropic) are omitted on replay.
+    #[serde(skip)]
+    pub(crate) prefix_altered: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -447,6 +491,10 @@ pub struct CustomMessage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub details: Option<Value>,
     pub timestamp: i64,
+    // Stable delivery identity for queued custom deliveries (e.g. `<queue_id>:<offset>`) and
+    // companion voice notices (`<steer_id>:voice-notice`), invariant to batch timestamp rewrites.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steer_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -515,7 +563,7 @@ pub fn bash_execution_text(execution: &BashExecutionMessage) -> String {
 
 // A user-role block for pi's summaries and recorded user shell commands.
 fn user_text(text: String, timestamp: i64) -> Message {
-    Message::User(UserMessage { content: TextOrBlocks::Blocks(vec![Content::text(text)]), timestamp, timer: None, origin: InputOrigin::Unknown, voice: None })
+    Message::User(UserMessage { content: TextOrBlocks::Blocks(vec![Content::text(text)]), timestamp, timer: None, origin: InputOrigin::Unknown, voice: None, steer_id: None, harness_notice: false, rewritable_notice_envelope: false })
 }
 
 // The session keeps the token, so this line never changes with a delivery or a reopen. It
@@ -530,7 +578,7 @@ fn notice_attribute(text: &str) -> String {
 
 // A notice is an attributed user-role append on every API, including ACP. No earlier prompt
 // or history bytes change. The payload itself stays byte-for-byte as recorded.
-fn harness_message(origin: &InputOrigin, content: &TextOrBlocks, timestamp: i64, token: Option<&str>) -> Message {
+fn harness_message(origin: &InputOrigin, content: &TextOrBlocks, timestamp: i64, steer_id: Option<String>, token: Option<&str>, rewritable_notice_envelope: bool) -> Message {
     let mut blocks = content.clone().into_blocks();
     let sender = match origin { InputOrigin::AgentMessage { session } | InputOrigin::LaneReport { session } => session.as_str(), _ => "piccosta" };
     let at = crate::clock::iso_from_ms(timestamp);
@@ -540,7 +588,7 @@ fn harness_message(origin: &InputOrigin, content: &TextOrBlocks, timestamp: i64,
     };
     blocks.insert(0, Content::text(opening));
     if token.is_some() { blocks.push(Content::text("</piccosta-notice>")); }
-    Message::User(UserMessage { content: TextOrBlocks::Blocks(blocks), timestamp, timer: None, origin: InputOrigin::Unknown, voice: None })
+    Message::User(UserMessage { content: TextOrBlocks::Blocks(blocks), timestamp, timer: None, origin: InputOrigin::Unknown, voice: None, steer_id, harness_notice: matches!(origin, InputOrigin::Harness { .. }), rewritable_notice_envelope })
 }
 
 // Old entries have no source and keep pi's exact projection, including Custom's block shape.
@@ -551,9 +599,9 @@ pub fn to_model_messages(messages: &[AgentMessage], notice_token: Option<&str>) 
         let converted = match message {
             AgentMessage::Custom(custom) if custom.custom_type == crate::intent_review::RECORD => continue,
             AgentMessage::System(system) => Message::System(system.clone()),
-            AgentMessage::User(user) if user.origin.is_notice() => harness_message(&user.origin, &user.content, user.timestamp, notice_token),
+            AgentMessage::User(user) if user.origin.is_notice() => harness_message(&user.origin, &user.content, user.timestamp, user.steer_id.clone(), notice_token, false),
             AgentMessage::User(user) => {
-                let mut projected = UserMessage { timer: None, origin: InputOrigin::Unknown, voice: None, ..user.clone() };
+                let mut projected = UserMessage { timer: None, origin: InputOrigin::Unknown, voice: None, harness_notice: false, rewritable_notice_envelope: false, ..user.clone() };
                 if let Some(interface) = user.origin.unverified_interface() {
                     let mut blocks = projected.content.into_blocks();
                     blocks.insert(0, Content::text(format!("[{}, interface {}]", user.origin.label(), interface)));
@@ -569,9 +617,9 @@ pub fn to_model_messages(messages: &[AgentMessage], notice_token: Option<&str>) 
                 }
                 user_text(bash_execution_text(execution), execution.timestamp)
             }
-            AgentMessage::Custom(custom) if !custom.origin.is_unknown() => harness_message(&custom.origin, &custom.content, custom.timestamp, notice_token),
+            AgentMessage::Custom(custom) if !custom.origin.is_unknown() => harness_message(&custom.origin, &custom.content, custom.timestamp, custom.steer_id.clone(), notice_token, true),
             AgentMessage::Custom(custom) => Message::User(UserMessage {
-                content: TextOrBlocks::Blocks(custom.content.clone().into_blocks()), timestamp: custom.timestamp, timer: None, origin: InputOrigin::Unknown, voice: None,
+                content: TextOrBlocks::Blocks(custom.content.clone().into_blocks()), timestamp: custom.timestamp, timer: None, origin: InputOrigin::Unknown, voice: None, steer_id: custom.steer_id.clone(), harness_notice: false, rewritable_notice_envelope: false,
             }),
             AgentMessage::BranchSummary(branch) => user_text(
                 format!("{BRANCH_SUMMARY_PREFIX}{}{BRANCH_SUMMARY_SUFFIX}", branch.summary),

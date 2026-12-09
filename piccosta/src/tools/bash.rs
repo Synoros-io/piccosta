@@ -258,23 +258,7 @@ fn spawn(command: &str, own: bool, context: &ToolContext) -> Result<(u32, Arc<Re
     let error_writer = writer.try_clone().map_err(|error| format!("pipe: {error}"))?;
     let mut process = std::process::Command::new(&shell);
     process.arg("-c").arg(command).current_dir(&context.cwd).stdin(Stdio::null()).stdout(writer).stderr(error_writer);
-
-    // The agent dir's bin/ first on PATH, and the session variables from this session only.
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    if !std::env::split_paths(&path).any(|dir| dir == context.shared.bin_dir) {
-        let joined = std::env::join_paths(std::iter::once(context.shared.bin_dir.clone()).chain(std::env::split_paths(&path)));
-        if let Ok(joined) = joined {
-            process.env("PATH", joined);
-        }
-    }
-    for name in SESSION_VARIABLES {
-        process.env_remove(name);
-    }
-    let [id, file, provider, model, level] = SESSION_VARIABLES;
-    process.env(id, &context.session_id).env(provider, &context.provider).env(model, &context.model_id).env(level, &context.thinking_level);
-    if let Some(path) = &context.session_file {
-        process.env(file, path);
-    }
+    session_environment(&mut process, context);
 
     // Its own session, as Node's detached spawn does: a process group we can kill as one, and no
     // controlling terminal, so nothing it runs can grab the TUI's keyboard. A read-only job's
@@ -292,6 +276,26 @@ fn spawn(command: &str, own: bool, context: &ToolContext) -> Result<(u32, Arc<Re
     drop(process);
     let pipe = crate::proc::pipe(reader).map_err(|error| format!("pipe: {error}"))?;
     Ok((child.id(), Arc::new(pipe)))
+}
+
+// What a process the session starts (a command, the python tool's interpreter) is told: the agent
+// dir's bin/ first on PATH, and the session variables from this session only.
+pub(super) fn session_environment(process: &mut std::process::Command, context: &ToolContext) {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    if !std::env::split_paths(&path).any(|dir| dir == context.shared.bin_dir) {
+        let joined = std::env::join_paths(std::iter::once(context.shared.bin_dir.clone()).chain(std::env::split_paths(&path)));
+        if let Ok(joined) = joined {
+            process.env("PATH", joined);
+        }
+    }
+    for name in SESSION_VARIABLES {
+        process.env_remove(name);
+    }
+    let [id, file, provider, model, level] = SESSION_VARIABLES;
+    process.env(id, &context.session_id).env(provider, &context.provider).env(model, &context.model_id).env(level, &context.thinking_level);
+    if let Some(path) = &context.session_file {
+        process.env(file, path);
+    }
 }
 
 // Read the pipe into the channel until it closes.
@@ -482,7 +486,7 @@ async fn run(arguments: &Arguments, context: &ToolContext<'_>) -> Result<Run, St
     // longcmd kept commands with a timeout in the foreground.
     // With no wait at all (background: true, or a soft limit of 0) it goes now: a zero sleep fires
     // on the timer's next tick, by which time a quick command's output has won the loop below.
-    if arguments.background || shared.jobs.soft_limit.is_zero() {
+    if arguments.background || (shared.jobs.soft_limit.is_zero() && !context.in_code) {
         return Ok(Run::Background(to_background(arguments, context, &mut output, pid, kill.clone(), started, Tail::default(), events)));
     }
     let mut tail = Tail::default();
@@ -535,7 +539,9 @@ async fn run(arguments: &Arguments, context: &ToolContext<'_>) -> Result<Run, St
                     () = &mut soft_limit => {}
                     () = &mut detach => {}
                 }
-            }, if !kill.is_cancelled() => {
+            // A command a python cell runs stays in the foreground unless it asked for the
+            // background: the cell moves as a whole (python.rs).
+            }, if !kill.is_cancelled() && !context.in_code => {
                 return Ok(Run::Background(to_background(arguments, context, &mut output, pid, kill.clone(), started, std::mem::take(&mut tail), events)));
             }
             () = context.cancel.cancelled(), if !kill.is_cancelled() => kill.cancel(),
@@ -580,7 +586,7 @@ fn to_background(
 ) -> ToolOutput {
     let shared = context.shared.clone();
     let session_tag: String = if context.session_id.is_empty() { std::process::id().to_string() } else { context.session_id.chars().take(8).collect() };
-    let job = shared.jobs.start(&session_tag, &arguments.command, pid, kill, started, output.take_spill());
+    let job = shared.jobs.start(&session_tag, &arguments.command, pid, kill, started, output.take_spill(), true);
     let (text, cut) = tail.text();
     let status = format!(
         "[Still running after {}; moved to background job {}, pid {}. {}Full output, including what it prints from now on: {}]",

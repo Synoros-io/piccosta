@@ -28,9 +28,11 @@ pub const LISTS_DIR: &str = "models";
 // session header too, 2026-11-03).
 const OPENCODE_GO_MODELS: &str = "https://opencode.ai/zen/go/v1/models";
 // Codex's list, under its backend. It leaves out a model newer than the client_version asked with,
-// so piccosta asks as settings.json's `models.codexClientVersion` says, else as the Codex CLI last
-// did ($CODEX_HOME/models_cache.json), else as the one installed says it is (`codex --version`),
-// else as the CLI installed here on 2026-11-03 did.
+// so piccosta asks as settings.json's `models.codexClientVersion` says, else as the newer of what
+// the Codex CLI last asked as ($CODEX_HOME/models_cache.json) and what the one on PATH says it is
+// (`codex --version`), else as the CLI installed here on 2026-11-03 did. Newer, because another
+// Codex can write that cache: the ChatGPT desktop app bundles an older CLI (0.159.2 on
+// 2026-11-19), and asking as it hid every model released since.
 const CODEX_MODELS_PATH: &str = "/codex/models";
 const CODEX_CLIENT_VERSION: &str = "0.166.0";
 // What Codex's list leaves out: the output limit, and the transcript features, both what pi's
@@ -41,6 +43,14 @@ const CODEX_COMPAT: &str = r#"{"supportsMidConvoSystemMessages": true, "supports
 // burst (subagents, tell) don't each ask; /models refresh always asks. And how long one list may
 // take. settings.json's `models.freshSeconds` and `models.timeoutSeconds` replace them.
 const LISTS_FRESH_S: u64 = 15 * 60;
+// Google's list comes 50 models a page unless asked for more, and 1000 is the most a page holds
+// (models.list); 65 models came on 2026-12-01, so one page holds them all.
+const GOOGLE_PAGE_SIZE: u32 = 1000;
+// The thinking levels a Gemini model offers. Asked of Google with a key on 2026-12-01: Gemini 4 Neon,
+// 3.8 Flash and 3.1 Pro take LOW, MEDIUM and HIGH and refuse MINIMAL; a zero budget (off) doesn't
+// stop Gemini 3 or 4 thinking, and 3.1 Pro refuses it. Gemma 4 takes only MINIMAL and HIGH, so its
+// low and medium are refused by Google with that reason.
+const GOOGLE_EFFORTS: [&str; 3] = ["low", "medium", "high"];
 const LIST_TIMEOUT_S: u64 = 10;
 
 // Refresh and addition use the same deadline and origin-only redirect policy.
@@ -111,7 +121,7 @@ fn list_copy(agent_dir: &Path, provider: &str) -> PathBuf {
 // provider with a baseUrl and no models of its own.
 fn listed_providers(file: &ModelsFile) -> Vec<String> {
     let known = crate::auth::ACCOUNTS.iter().map(|account| account.provider.to_string());
-    let configured = file.providers.iter().filter(|(id, config)| crate::auth::account(id).is_none() && (config.base_url.is_some() || config.api.as_deref() == Some(crate::provider::acp_client::API)) && config.models.is_empty());
+    let configured = file.providers.iter().filter(|(id, config)| crate::auth::account(id).is_none() && (config.base_url.is_some() || config.api.as_deref().is_some_and(crate::provider::is_external_agent)) && config.models.is_empty());
     known.chain(configured.map(|(id, _)| id.clone())).collect()
 }
 
@@ -134,8 +144,8 @@ fn input_kinds(types: &Value) -> Value {
 
 // Text prices in opencode's list, including its context-size overrides. Input: cost.text.
 // Output: ModelCost's flat rates and tiers. Cache writes can be a number or prices by retention;
-// the ordinary write rate uses 30m, while an explicit 1h rate stays separate. A 12h rate isn't a
-// 1h rate. Unknown shapes reach checked rather than silently becoming free.
+// the ordinary write rate uses 5m or 30m, while an explicit 1h rate stays separate. A 12h rate
+// isn't a 1h rate. Unknown shapes reach checked rather than silently becoming free.
 fn opencode_cost(text: &Value) -> Value {
     let rates = |threshold: Option<u64>| {
         let side = |name: &str| {
@@ -153,7 +163,7 @@ fn opencode_cost(text: &Value) -> Value {
         let price = |value: &Value| if value.is_null() { 0.into() } else { value.clone() };
         let write = &input["cache"]["write"];
         let mut cost = json!({"input": price(&input["price"]), "output": price(&output["price"]),
-            "cacheRead": price(&input["cache"]["read"]), "cacheWrite": price(write.get("30m").unwrap_or(write))});
+            "cacheRead": price(&input["cache"]["read"]), "cacheWrite": price(write.get("30m").filter(|v| !v.is_null()).or_else(|| write.get("5m").filter(|v| !v.is_null())).unwrap_or(write))});
         if let Some(hour) = write.get("1h") { cost["cacheWrite1h"] = hour.clone(); }
         cost
     };
@@ -231,6 +241,23 @@ fn claude_model(raw: &Value) -> Value {
 }
 
 // One model of a configured provider's OpenAI-style list, with pi's defaults for what it doesn't say.
+// One model of Google's own list (the Gemini API's models.list) as piccosta's, or None for one that
+// can't hold a conversation. Google gives each model its limits, the methods it serves and whether
+// it thinks, but not its input types or thinking levels (checked with a key, 2026-12-01). So a model
+// that serves generateContent and thinks is a chat model: the rest are speech, music, image and
+// embedding models. It takes images, as every such Gemini and Gemma model does. And it offers
+// GOOGLE_EFFORTS, the levels Gemini 3 and 4 take, as opencode's catalog lists them for Gemini 4.
+fn google_model(raw: &Value, config: &ProviderConfig) -> Option<Value> {
+    let serves_chat = raw["supportedGenerationMethods"].as_array().into_iter().flatten().any(|method| method == "generateContent");
+    if !serves_chat || raw["thinking"] != true {
+        return None;
+    }
+    let id = listed_id(raw)?;
+    Some(json!({"id": id, "name": raw["displayName"].as_str().unwrap_or(id), "api": "google-generative-ai", "baseUrl": config.base_url,
+        "reasoning": true, "input": ["text", "image"], "contextWindow": raw["inputTokenLimit"], "maxTokens": raw["outputTokenLimit"],
+        "thinkingLevelMap": effort_map(&GOOGLE_EFFORTS)}))
+}
+
 fn listed_model(raw: &Value, config: &ProviderConfig) -> Option<Value> {
     let id = listed_id(raw)?;
     Some(json!({"id": id, "name": id, "api": config.api.as_deref().unwrap_or("openai-completions"), "baseUrl": config.base_url, "input": ["text"],
@@ -238,6 +265,19 @@ fn listed_model(raw: &Value, config: &ProviderConfig) -> Option<Value> {
 }
 
 // The add flow already fetched these ids; keep them just as refresh_models keeps a fetched list.
+// The add flow's list for a provider whose list says more than its ids (Google's gives limits and
+// thinking): fetched again through the conversion a refresh uses, so each model is ready to pick as
+// it will be after one. Input: the agent dir, the provider's name and its settings as saved.
+// Output: how many models it kept.
+pub(crate) async fn keep_fetched_list(agent_dir: &Path, provider: &str, config: &ProviderConfig) -> Result<usize, String> {
+    let settings = crate::config::Settings::load(agent_dir, None);
+    let paths = crate::auth::CredentialPaths::from_environment(agent_dir);
+    let client = list_client(&settings).build().map_err(|error| error.to_string())?;
+    let (models, _) = fetch_list(&client, provider, Some(config), &paths, &settings).await?;
+    keep_list(&list_copy(agent_dir, provider), &models).map_err(|error| error.to_string())?;
+    Ok(models.len())
+}
+
 pub(crate) fn keep_added_list(agent_dir: &Path, provider: &str, ids: &[String], config: &ProviderConfig) -> Result<(), String> {
     let (models, _) = checked(provider, ids.iter().filter_map(|id| listed_model(&json!({"id": id}), config)), home(provider, Some(config))?)?;
     keep_list(&list_copy(agent_dir, provider), &models).map_err(|error| error.to_string())
@@ -262,6 +302,10 @@ async fn fetch_list(client: &reqwest::Client, provider: &str, config: Option<&Pr
         let models = tokio::time::timeout(list_seconds(settings, "models.timeoutSeconds", LIST_TIMEOUT_S), crate::provider::acp_client::offered_models(config)).await.map_err(|_| "ACP discovery timed out")??;
         return checked(provider, models.into_iter(), None);
     }
+    if let Some(config) = config.filter(|config| config.api.as_deref() == Some(crate::provider::agy::API)) {
+        let models = tokio::time::timeout(list_seconds(settings, "models.timeoutSeconds", LIST_TIMEOUT_S), crate::provider::agy::offered_models(config)).await.map_err(|_| "agy model discovery timed out")??;
+        return checked(provider, models.into_iter(), None);
+    }
     let credential = crate::auth::credential_for(provider, config, paths).await;
     let owner = crate::auth::account(provider).map(|account| &account.owner);
     // Claude counts as connected only with Claude Code found and logged in (auth.rs), and its
@@ -269,6 +313,11 @@ async fn fetch_list(client: &reqwest::Client, provider: &str, config: Option<&Pr
     if owner == Some(&Owner::ClaudeCode) {
         credential?;
         return checked(provider, crate::provider::claude::offered_models().await?.iter().map(claude_model), None);
+    }
+    if owner == Some(&Owner::Pi) {
+        credential?;
+        let models = crate::provider::google_interactions::offered_models(config, settings).await?;
+        return checked(provider, models.into_iter(), home(provider, config)?);
     }
     let (url, credential, pointer, convert): (String, _, &str, Convert) = match owner {
         Some(Owner::Opencode) => {
@@ -278,9 +327,14 @@ async fn fetch_list(client: &reqwest::Client, provider: &str, config: Option<&Pr
         Some(Owner::CodexCli) => {
             let base = config.and_then(|config| config.base_url.clone()).unwrap_or(crate::provider::codex::DEFAULT_BASE_URL.into());
             let cache: Value = fs::read_to_string(paths.codex_home.join("models_cache.json")).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
-            let version = match settings.get("models.codexClientVersion").and_then(Value::as_str).or(cache["client_version"].as_str()) {
+            let version = match settings.get("models.codexClientVersion").and_then(Value::as_str) {
                 Some(version) => version.to_string(),
-                None => installed_codex_version(list_seconds(settings, "models.timeoutSeconds", LIST_TIMEOUT_S)).await.unwrap_or(CODEX_CLIENT_VERSION.into()),
+                None => {
+                    let installed = installed_codex_version(list_seconds(settings, "models.timeoutSeconds", LIST_TIMEOUT_S)).await;
+                    // Compared number by number, so 0.170.0 is newer than 0.159.2.
+                    let numbers = |version: &String| version.split('.').map(|part| part.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
+                    [cache["client_version"].as_str().map(str::to_string), installed].into_iter().flatten().max_by_key(numbers).unwrap_or(CODEX_CLIENT_VERSION.into())
+                }
             };
             (format!("{}{CODEX_MODELS_PATH}?client_version={version}", base.trim_end_matches('/')), Some(credential?), "/models", Box::new(move |raw: &Value| codex_model(raw, &base)))
         }
@@ -289,20 +343,30 @@ async fn fetch_list(client: &reqwest::Client, provider: &str, config: Option<&Pr
             let config = config.ok_or("no settings in models.json")?.clone();
             let credential = Some(credential?);
             let base = config.base_url.as_deref().ok_or("no baseUrl")?.trim_end_matches('/');
-            let route = if config.api.as_deref() == Some("anthropic-messages") { "/v1/models" } else { "/models" };
-            (format!("{base}{route}"), credential, "/data", Box::new(move |raw: &Value| listed_model(raw, &config)))
+            let google = config.api.as_deref() == Some("google-generative-ai");
+            let route = match config.api.as_deref() {
+                Some("anthropic-messages") => "/v1/models".to_string(),
+                Some("google-generative-ai") => format!("/models?pageSize={GOOGLE_PAGE_SIZE}"),
+                _ => "/models".to_string(),
+            };
+            (format!("{base}{route}"), credential, "/data", Box::new(move |raw: &Value| if google { google_model(raw, &config) } else { listed_model(raw, &config) }))
         }
     };
     // Authorized as inference is: the key, then the provider's own headers from models.json.
     let mut request = client.get(&url);
     if let Some(credential) = credential.filter(|credential| !credential.key.is_empty()) {
         credential.check_origin(&url)?;
-        match config.and_then(|config| config.api.as_deref()) {
+        let api = config.and_then(|config| config.api.as_deref());
+        match api {
             Some("anthropic-messages") => request = request.header("x-api-key", &credential.key).header("anthropic-version", crate::provider::anthropic_messages::ANTHROPIC_VERSION),
             Some("google-generative-ai") => request = request.header("x-goog-api-key", &credential.key),
             _ => {},
         }
-        request = request.bearer_auth(credential.key);
+        // Every API takes the key as a bearer token too, except Google's, which refuses a request
+        // that also carries one (401 UNAUTHENTICATED, checked 2026-12-01).
+        if api != Some("google-generative-ai") {
+            request = request.bearer_auth(&credential.key);
+        }
         if let Some(account) = credential.account_id {
             request = request.header("chatgpt-account-id", account);
         }
@@ -320,10 +384,11 @@ async fn fetch_list(client: &reqwest::Client, provider: &str, config: Option<&Pr
 // run through the bridge.
 fn home(provider: &str, config: Option<&ProviderConfig>) -> Result<Option<url::Origin>, String> {
     use crate::auth::Owner;
-    if config.is_some_and(|config| config.api.as_deref() == Some(crate::provider::acp_client::API)) { return Ok(None); }
+    if config.is_some_and(|config| config.api.as_deref().is_some_and(crate::provider::is_external_agent)) { return Ok(None); }
     let base = config.and_then(|config| config.base_url.as_deref());
     let base = match crate::auth::account(provider).map(|account| &account.owner) {
         Some(Owner::ClaudeCode) => return Ok(None),
+        Some(Owner::Pi) => base.unwrap_or(crate::provider::google_interactions::DEFAULT_BASE_URL),
         Some(Owner::Opencode) => base.unwrap_or(OPENCODE_GO_MODELS),
         Some(Owner::CodexCli) => base.unwrap_or(crate::provider::codex::DEFAULT_BASE_URL),
         None => base.ok_or("no baseUrl")?,
@@ -416,6 +481,14 @@ pub async fn refresh_models(agent_dir: PathBuf, force: bool) -> Vec<Result<Strin
     let mut lines = Vec::new();
     let mut providers = Vec::new();
     for provider in listed_providers(&file) {
+        // A provider that permits interactive use only (interactiveOnly in models.json) has its
+        // agent started by a person and never by piccosta on its own: its list is fetched only
+        // when a person asks (/models refresh, the forced fetch), in a piccosta a person started.
+        // Every other start, and every piccosta an agent started (a subagent, a lane's run, a
+        // command's), leaves the kept list as it is and starts nothing.
+        if file.providers.get(&provider).is_some_and(|config| config.interactive_only) && (!force || crate::manager::started_by_agent()) {
+            continue;
+        }
         let age = list_copy(&agent_dir, &provider).metadata().and_then(|metadata| metadata.modified()).ok().and_then(|modified| modified.elapsed().ok());
         if force || age.is_none_or(|age| age >= lists_fresh) {
             providers.push(provider);
@@ -601,15 +674,15 @@ pub struct ProviderConfig {
     #[serde(default)]
     pub command: Vec<String>,
     #[serde(default)]
+    pub yolo_args: Vec<String>,
+    #[serde(default)]
     pub interactive_only: bool,
     // Extra select values, validated against the agent's current configOptions before sending.
     #[serde(default)]
     pub config_options: IndexMap<String, String>,
     // Optional provider-owned model restriction (a regex); discovery still supplies the IDs.
     pub model_filter: Option<String>,
-    // An agent-specific system-prompt extension, with {systemPrompt} replaced by our sections.
-    // Omitted by default; an ACP agent without an append capability gets labelled instructions
-    // as the first prompt's context instead.
+    // Agent-specific ACP metadata, sent as written, without piccosta's instructions.
     pub session_meta: Option<Value>,
     pub base_url: Option<String>,
     // The key, or `$VAR`, or `!command` whose output is the key. See auth.rs.
@@ -739,7 +812,26 @@ impl ModelRegistry {
         for (provider, list) in models_by_provider {
             for mut raw in list {
                 raw.entry("provider").or_insert(Value::String(provider.clone()));
-                if let Some(config) = file.providers.get(&provider) && !config.accepts_model(raw.get("id").and_then(Value::as_str).unwrap_or_default())? { continue; }
+                if let Some(config) = file.providers.get(&provider) {
+                    let raw_id = raw.get("id").and_then(Value::as_str).unwrap_or_default();
+                    let accepted = if raw.get("api").and_then(Value::as_str) == Some(crate::provider::agy::API)
+                        && let Some(map) = raw.get("thinkingLevelMap").and_then(Value::as_object)
+                    {
+                        let mut any_variant = false;
+                        for v in map.values().filter_map(Value::as_str) {
+                            if config.accepts_model(&format!("{raw_id}-{v}"))? {
+                                any_variant = true;
+                                break;
+                            }
+                        }
+                        any_variant || config.accepts_model(raw_id)?
+                    } else {
+                        config.accepts_model(raw_id)?
+                    };
+                    if !accepted {
+                        continue;
+                    }
+                }
                 let interactive = file.providers.get(&provider).is_some_and(|config| config.interactive_only);
                 raw.insert("interactiveOnly".into(), interactive.into());
                 let id = raw.get("id").and_then(Value::as_str).unwrap_or("?").to_string();

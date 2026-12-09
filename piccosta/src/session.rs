@@ -49,9 +49,11 @@ pub(crate) struct UserSource<'a> {
 pub(crate) fn user_sources<'a>(branch: &[&'a SessionEntry]) -> Vec<UserSource<'a>> {
     let mut pending = Vec::new();
     let mut sources = Vec::new();
+    // A dropped one was never taken, so no later message is its replay.
+    let dropped = dropped_ids(branch);
     for entry in branch {
         match *entry {
-            SessionEntry::Custom { base, custom_type, data: Some(data), .. } if custom_type == QUEUED_TYPE => {
+            SessionEntry::Custom { base, custom_type, data: Some(data), .. } if custom_type == QUEUED_TYPE && !dropped.contains(base.id.as_str()) => {
                 let text = data["text"].as_str().map(str::to_string).or_else(|| serde_json::from_value::<UserMessage>(data["message"].clone()).ok()
                     .filter(|message| message.origin.is_unknown()).map(|message| message.content.text()));
                 if let (Some(text), Some(id)) = (text, data["delivery_id"].as_str()) {
@@ -125,6 +127,12 @@ fn discussion(session: &Session, call: &str, start: Option<&str>) -> String {
 
 // Both tools borrow the live session. Only callers without it need to reopen the file; no file
 // (--no-session) still means the task alone, even though that session exists in memory.
+// A session's id from its file's name (<time>_<id>.jsonl, as Session::create names them). Empty for
+// a name that isn't one.
+pub fn id_of(path: &Path) -> String {
+    path.file_stem().and_then(|stem| stem.to_str()).and_then(|stem| stem.rsplit_once('_')).map_or_else(String::new, |(_, id)| id.to_string())
+}
+
 pub fn delegation_message(context: &crate::tools::ToolContext<'_>, start: Option<&str>, task: &str) -> Result<String, String> {
     let Some(file) = context.session_file.as_deref() else { return Ok(task.to_string()) };
     let disk;
@@ -158,7 +166,7 @@ pub struct SessionHeader {
     pub notice_token: Option<String>,
     pub timestamp: String,
     pub cwd: String,
-    // The session this one was forked from, as a file path.
+    // The session this one was forked from or started by, as a file path.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_session: Option<String>,
 }
@@ -267,6 +275,8 @@ pub enum SessionEntry {
         #[serde(skip_serializing_if = "Option::is_none")]
         details: Option<Value>,
         display: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        steer_id: Option<String>,
     },
     // A later change to what an earlier entry contributes to context. None leaves it out.
     ContextEdit {
@@ -591,27 +601,6 @@ impl Follower {
         })?;
         Ok(Self { session: session.unwrap(), cursor })
     }
-
-    // None unchanged, Some(true) a replacement or branch/context change, Some(false) extension.
-    pub fn advance(&mut self) -> Result<Option<bool>, OpenError> {
-        let path = self.session.file().unwrap().to_path_buf();
-        let (mut changed, mut replace) = (false, false);
-        self.cursor = Cursor::scan(&path, Some(&self.cursor), |_| true, |record| {
-            changed = true;
-            match record {
-                Record::Header(header) => {
-                    replace = true;
-                    self.session = Session { header, entries: Vec::new(), index_by_id: HashMap::new(), leaf_id: None, file: Some(path.clone()), flushed: true };
-                }
-                Record::Entry(entry) => {
-                    let entry = *entry;
-                    replace |= entry.parent_id() != self.session.leaf_id() || self.session.entry(entry.id()).is_some() || matches!(entry, SessionEntry::Compaction { .. } | SessionEntry::ContextEdit { .. });
-                    self.session.index_entry(entry);
-                }
-            }
-        })?;
-        Ok(changed.then_some(replace))
-    }
 }
 
 // A session: its header, its entries in file order, and the current leaf.
@@ -633,6 +622,21 @@ pub struct Session {
 // A message sent while nothing ran the session, or left unread by a stop: never sent to a model as
 // it is; the session's next turn takes it, ahead of its own message (agent.rs run_from).
 pub const QUEUED_TYPE: &str = "piccosta-queued";
+// Queued entries dropped unread past their deadline (agent.rs expire_queue), {"entries": [ids],
+// "text": what went}: the queue leaves them out from then on, as if a turn had taken them.
+pub const DROPPED_TYPE: &str = "piccosta-queue-dropped";
+// Write-ahead marker written atomically ahead of a multi-message queued batch, naming the planned
+// entry IDs of the queued messages being consumed: if a crash cuts the write mid-batch, reopen
+// recovers the unlanded tail instead of treating the whole queue as consumed.
+pub const CONSUMING_TYPE: &str = "piccosta-queue-consuming";
+
+// The ids of the queued entries a drop on `branch` names.
+fn dropped_ids<'a>(branch: &[&'a SessionEntry]) -> std::collections::HashSet<&'a str> {
+    branch.iter().filter_map(|entry| match entry {
+        SessionEntry::Custom { custom_type, data: Some(data), .. } if custom_type == DROPPED_TYPE => data["entries"].as_array(),
+        _ => None,
+    }).flatten().filter_map(Value::as_str).collect()
+}
 
 // Closed sessions: the ones someone said are done (a manager's `sessions close`, the terminal's
 // /close, a subagent's run when it ends). A closed session leaves the lists that show what's
@@ -714,23 +718,33 @@ impl Session {
     // A missing file becomes a new session at that path, and an empty file gets a header, as pi
     // does for `--session <path>`. Blank and malformed lines are skipped.
     pub fn open(path: &Path, cwd: &Path) -> Result<Session, OpenError> {
-        let text = match fs::read(path) {
-            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let mut session = Session::create(cwd, None);
-                session.file = Some(path.to_path_buf());
-                return Ok(session);
+        Self::open_with_parent(path, cwd, None)
+    }
+
+    pub(crate) fn open_with_parent(path: &Path, cwd: &Path, parent: Option<String>) -> Result<Session, OpenError> {
+        let existed = match fs::read(path) {
+            Ok(bytes) => {
+                let text = String::from_utf8_lossy(&bytes);
+                if !text.trim().is_empty() { return Session::parse(path, &text); }
+                true
             }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
             Err(error) => return Err(error.into()),
         };
-
-        if text.trim().is_empty() {
-            let mut session = Session::create(cwd, None);
-            session.file = Some(path.to_path_buf());
-            session.write_whole_file()?;
-            return Ok(session);
+        let mut session = Self::create(cwd, None);
+        // A reserved name already has an id, even if no header made it to disk.
+        if let Some((stamp, id)) = path.file_stem().and_then(|stem| stem.to_str()).and_then(|stem| stem.rsplit_once('_'))
+            && let Some((date, time)) = stamp.split_once('T').filter(|(date, time)| date.len() == "YYYY-MM-DD".len() && time.len() == "HH-MM-SS-mmmZ".len())
+            && let Some(ms) = clock::ms_from_iso(&format!("{date}T{}", time.replacen('-', ":", 2).replacen('-', ".", 1)))
+            && clock::iso_from_ms(ms).replace([':', '.'], "-") == stamp
+            && uuid::Uuid::parse_str(id).is_ok()
+        {
+            session.header.id = id.into();
         }
-        Session::parse(path, &text)
+        session.header.parent_session = parent;
+        session.file = Some(path.to_path_buf());
+        if existed { session.write_whole_file()?; }
+        Ok(session)
     }
 
     // A session file as it is, for reading only: nothing is written, so it's safe on a file another
@@ -745,12 +759,35 @@ impl Session {
         let Some(first) = values.next() else { return Err(OpenError::NotASession(path.to_path_buf())) };
         let header = parse_header(path, first)?;
         let mut session = Session { header, entries: Vec::new(), index_by_id: HashMap::new(), leaf_id: None, file: Some(path.to_path_buf()), flushed: true };
-        for value in values {
-            if let Some(entry) = entry_from_value(value) {
-                session.index_entry(entry);
-            }
-        }
+        session.index_values(values);
         Ok(session)
+    }
+
+    // Complete lines from the file a view reads continuing the same in-memory tree, without writing
+    // it, saying whether they changed what came before (a branch, a compaction, an entry written
+    // again), which a view shows by building itself again rather than adding to itself
+    // (attach/view.rs grow).
+    pub(crate) fn follow_lines(&mut self, text: &str) -> bool {
+        let mut replace = false;
+        for entry in text.split('\n').filter_map(parse_line).filter_map(entry_from_value) {
+            replace |= entry.parent_id() != self.leaf_id() || self.entry(entry.id()).is_some() || matches!(entry, SessionEntry::Compaction { .. } | SessionEntry::ContextEdit { .. });
+            self.index_entry(entry);
+        }
+        replace
+    }
+
+    // Entries from before the earliest ones held (an attachment's older history), put in front;
+    // the leaf stays where it was.
+    pub(crate) fn prepend_lines(&mut self, text: &str) {
+        let (leaf, later) = (self.leaf_id.take(), std::mem::take(&mut self.entries));
+        self.index_by_id.clear();
+        self.index_values(text.split('\n').filter_map(parse_line));
+        for entry in later { self.index_entry(entry); }
+        self.leaf_id = leaf;
+    }
+
+    fn index_values(&mut self, values: impl Iterator<Item = Value>) {
+        for entry in values.filter_map(entry_from_value) { self.index_entry(entry); }
     }
 
     // The settings at the leaf, without cloning the projected conversation.
@@ -862,6 +899,7 @@ impl Session {
             origin: message.origin.clone(),
             details: message.details.clone(),
             display: message.display,
+            steer_id: message.steer_id.clone(),
         })
     }
 
@@ -904,7 +942,7 @@ impl Session {
         // A last line without its newline (a crash mid-write) gets one first, so this entry starts
         // on a fresh line instead of joining the broken one. Only the writer does this: opening a
         // session to look at it never writes to it, as another piccosta may be mid-append.
-        let mut last = [b'\n'];
+        let mut last = *b"\n";
         if length > 0 {
             file.seek(io::SeekFrom::Start(length - 1))?;
             file.read_exact(&mut last)?;
@@ -913,6 +951,134 @@ impl Session {
         if let Err(error) = file.write_all(line.as_bytes()) {
             if let Err(rollback) = file.set_len(length) {
                 return Err(io::Error::new(error.kind(), format!("{error}; could not remove partial entry: {rollback}")));
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    // Flush a session journal file to stable storage before promoting dependent sidecar state.
+    pub(crate) fn sync_path(path: &Path) -> io::Result<()> {
+        OpenOptions::new().append(true).open(path)?.sync_all()
+    }
+
+    // Flush this session's journal file to stable storage before promoting dependent sidecar state.
+    pub(crate) fn sync(&self) -> io::Result<()> {
+        if let Some(path) = &self.file && self.flushed {
+            Self::sync_path(path)?;
+        }
+        Ok(())
+    }
+
+    // Append a batch of `(message, is_queued)` items as chained entries in one write (with length
+    // rollback on error). When `>= 2` queued items are consumed together, prepend `CONSUMING_TYPE`
+    // naming each item's planned output ID plus its source `(queue_id, offset)` so even repeated
+    // crashes mid-batch recover any unlanded, non-dropped tail.
+    pub(crate) fn append_message_batch(&mut self, messages: &[(AgentMessage, bool)]) -> io::Result<()> {
+        if messages.is_empty() {
+            return Ok(());
+        }
+        let queued_total = messages.iter().filter(|(_, is_queued)| *is_queued).count();
+        let sources: Vec<(String, usize)> = if queued_total >= 2 {
+            self.queued_items().into_iter().take(queued_total).map(|(id, offset, _)| (id, offset)).collect()
+        } else {
+            Vec::new()
+        };
+        let write_marker = sources.len() >= 2;
+        let mut source_iter = sources.into_iter();
+        let mut used_ids = std::collections::HashSet::new();
+        let mut fresh_id = || loop {
+            let id = self.new_entry_id();
+            if used_ids.insert(id.clone()) {
+                return id;
+            }
+        };
+        let mut parent = self.leaf_id.clone();
+        let now = clock::iso_from_ms(clock::now_ms());
+        let mut next_base = || {
+            let base = EntryBase { id: fresh_id(), parent_id: parent.clone(), timestamp: now.clone() };
+            parent = Some(base.id.clone());
+            base
+        };
+        let marker_base = write_marker.then(&mut next_base);
+        let mut entries = Vec::with_capacity(messages.len() + usize::from(marker_base.is_some()));
+        let mut queued_items = Vec::with_capacity(queued_total);
+        for (message, is_queued) in messages {
+            let base = next_base();
+            if *is_queued && let Some((queue_id, offset)) = source_iter.next() {
+                queued_items.push(serde_json::json!({
+                    "entry_id": base.id,
+                    "queue_id": queue_id,
+                    "offset": offset,
+                }));
+            }
+            let entry = match message {
+                AgentMessage::Custom(custom) => SessionEntry::CustomMessage {
+                    base,
+                    custom_type: custom.custom_type.clone(),
+                    content: Some(custom.content.clone()),
+                    origin: custom.origin.clone(),
+                    details: custom.details.clone(),
+                    display: custom.display,
+                    steer_id: custom.steer_id.clone(),
+                },
+                other => SessionEntry::Message { base, message: other.clone() },
+            };
+            entries.push(entry);
+        }
+        if let Some(base) = marker_base {
+            entries.insert(0, SessionEntry::Custom {
+                base,
+                custom_type: CONSUMING_TYPE.into(),
+                data: Some(serde_json::json!({ "items": queued_items })),
+            });
+        }
+        self.persist_entries(&entries)?;
+        for entry in entries {
+            self.index_entry(entry);
+        }
+        Ok(())
+    }
+
+    fn persist_entries(&mut self, entries: &[SessionEntry]) -> io::Result<()> {
+        let Some(path) = &self.file else { return Ok(()) };
+        let mut buf = String::new();
+        for entry in entries {
+            buf.push_str(&serde_json::to_string(entry).map_err(io::Error::other)?);
+            buf.push('\n');
+        }
+        if !self.flushed {
+            let triggers_flush = self.has_conversation()
+                || entries.iter().any(|entry| {
+                    matches!(entry, SessionEntry::Message { message: AgentMessage::User(_) | AgentMessage::Assistant(_), .. })
+                        || matches!(entry, SessionEntry::Custom { custom_type, .. } if custom_type == QUEUED_TYPE)
+                });
+            if !triggers_flush {
+                return Ok(());
+            }
+            if let Some(dir) = path.parent() {
+                fs::create_dir_all(dir)?;
+            }
+            let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+            let text = self.whole_file_text() + &buf;
+            if let Err(error) = file.write_all(text.as_bytes()) {
+                let _ = fs::remove_file(path);
+                return Err(error);
+            }
+            self.flushed = true;
+            return Ok(());
+        }
+        let mut file = OpenOptions::new().read(true).append(true).open(path)?;
+        let length = file.metadata()?.len();
+        let mut last = *b"\n";
+        if length > 0 {
+            file.seek(io::SeekFrom::Start(length - 1))?;
+            file.read_exact(&mut last)?;
+        }
+        let payload = if last[0] == b'\n' { buf } else { format!("\n{buf}") };
+        if let Err(error) = file.write_all(payload.as_bytes()) {
+            if let Err(rollback) = file.set_len(length) {
+                return Err(io::Error::new(error.kind(), format!("{error}; could not remove partial batch: {rollback}")));
             }
             return Err(error);
         }
@@ -947,7 +1113,6 @@ impl Session {
     // losing the acknowledgement without starting another turn for the same occurrence.
     pub fn queue_delivery(&mut self, id: &str, message: UserMessage) -> io::Result<()> {
         if !self.has_delivery(id) {
-            if let Some(delivery) = &message.voice { crate::voice::record_usage(self, delivery)?; }
             self.append_custom(QUEUED_TYPE, Some(serde_json::json!({ "message": AgentMessage::User(message), "delivery_id": id })))?;
         }
         Ok(())
@@ -956,16 +1121,184 @@ impl Session {
     // A turn takes all queued input before responding. Its last user or custom message marks
     // what was consumed, including a turn that started with only a job report.
     pub fn queued(&self) -> Vec<AgentMessage> {
+        self.queued_items().into_iter().map(|(_, _, message)| message).collect()
+    }
+
+    fn is_queue_boundary(entry: &SessionEntry) -> bool {
+        match entry {
+            SessionEntry::Message { message: AgentMessage::User(_), .. } => true,
+            SessionEntry::CustomMessage { custom_type, .. } => {
+                !crate::voice::is_voice_notice(custom_type) && custom_type != crate::agent::LOOP_NOTE_TYPE
+            }
+            _ => false,
+        }
+    }
+
+    fn parse_queued_entry(entry: &SessionEntry) -> Option<(String, Vec<(usize, AgentMessage)>)> {
+        let SessionEntry::Custom { base, custom_type, data: Some(data) } = entry else { return None };
+        if custom_type != QUEUED_TYPE {
+            return None;
+        }
+        let fallback_ts = clock::ms_from_iso(&base.timestamp).unwrap_or(0);
+        let message = data.get("message").and_then(|message| serde_json::from_value(message.clone()).ok());
+        let texts = data.get("text").into_iter().chain(data["texts"].as_array().into_iter().flatten());
+        let messages = message
+            .into_iter()
+            .chain(texts.filter_map(|text| {
+                text.as_str().map(|text| {
+                    let mut user = UserMessage::new(text, Vec::new(), InputOrigin::Unknown);
+                    user.timestamp = fallback_ts;
+                    AgentMessage::User(user)
+                })
+            }))
+            // Enumerate BEFORE skipping empty entries so persisted `CONSUMING_TYPE` offsets
+            // stay aligned with original positions in legacy `texts` arrays (e.g. `["", "keep"]`).
+            .enumerate()
+            .filter(|(_, message)| !matches!(message, AgentMessage::User(user) if user.is_empty()))
+            .map(|(offset, mut message)| {
+                let id = format!("{}:{offset}", base.id);
+                match &mut message {
+                    AgentMessage::User(user) if user.steer_id.is_none() => user.steer_id = Some(id),
+                    AgentMessage::Custom(custom) if custom.steer_id.is_none() => custom.steer_id = Some(id),
+                    _ => {}
+                }
+                (offset, message)
+            })
+            .collect();
+        Some((base.id.clone(), messages))
+    }
+
+    // Queued items as `(queue_entry_id, offset, message)`, respecting `DROPPED_TYPE` across the
+    // whole branch. Voice harness notices (`voice-call`, `voice-filler`, `voice-quick`) are
+    // emitted beside a running turn and never mark queued user deliveries as consumed. If an
+    // interrupted multi-message batch wrote `CONSUMING_TYPE` and only part of its planned entries
+    // landed, recover each unlanded, non-dropped `(queue_id, offset)` by direct ID lookup (even
+    // across repeated crashes) plus any newer `QUEUED_TYPE` entries after the marker.
+    fn queued_items(&self) -> Vec<(String, usize, AgentMessage)> {
         let path = self.path_to_leaf();
-        let after = path.iter().rposition(|entry| matches!(entry, SessionEntry::Message { message: AgentMessage::User(_), .. } | SessionEntry::CustomMessage { .. })).map_or(0, |at| at + 1);
-        path[after..].iter().filter_map(|entry| match entry {
-            SessionEntry::Custom { custom_type, data: Some(data), .. } if custom_type == QUEUED_TYPE => Some(data),
+        let dropped = dropped_ids(&path);
+        if let Some((c_idx, items)) = path.iter().enumerate().rev().find_map(|(i, entry)| match entry {
+            SessionEntry::Custom { custom_type, data: Some(data), .. } if custom_type == CONSUMING_TYPE => {
+                let parsed: Vec<(&str, &str, usize)> = data["items"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(|item| {
+                        let entry_id = item["entry_id"].as_str()?;
+                        let queue_id = item["queue_id"].as_str()?;
+                        let offset = item["offset"].as_u64()? as usize;
+                        Some((entry_id, queue_id, offset))
+                    })
+                    .collect();
+                (!parsed.is_empty()).then_some((i, parsed))
+            }
             _ => None,
-        }).flat_map(|data| {
-            let message = data.get("message").and_then(|message| serde_json::from_value(message.clone()).ok());
-            let texts = data.get("text").into_iter().chain(data["texts"].as_array().into_iter().flatten());
-            message.into_iter().chain(texts.filter_map(|text| text.as_str().map(|text| AgentMessage::User(UserMessage::new(text, Vec::new(), InputOrigin::Unknown))))).collect::<Vec<_>>()
-        }).collect()
+        }) {
+            let id_set: std::collections::HashSet<&str> = items.iter().map(|(entry_id, _, _)| *entry_id).collect();
+            let tail = &path[c_idx + 1..];
+            let present: std::collections::HashSet<&str> = tail.iter().map(|entry| entry.id()).collect();
+            let superseded = tail.iter().any(|entry| Self::is_queue_boundary(entry) && !id_set.contains(entry.id()));
+            let completed = items.iter().all(|(entry_id, _, _)| present.contains(*entry_id));
+            if !superseded && !completed {
+                let by_id: HashMap<&str, &SessionEntry> = path.iter().copied().map(|entry| (entry.id(), entry)).collect();
+                let mut remaining = Vec::new();
+                for (entry_id, queue_id, offset) in items {
+                    if present.contains(entry_id) || dropped.contains(queue_id) {
+                        continue;
+                    }
+                    if let Some(entry) = by_id.get(queue_id)
+                        && let Some((id, messages)) = Self::parse_queued_entry(entry)
+                        && let Some((_, message)) = messages.into_iter().find(|(off, _)| *off == offset)
+                    {
+                        remaining.push((id, offset, message));
+                    }
+                }
+                for entry in tail {
+                    if let Some((id, messages)) = Self::parse_queued_entry(entry)
+                        && !dropped.contains(id.as_str())
+                    {
+                        for (offset, message) in messages {
+                            remaining.push((id.clone(), offset, message));
+                        }
+                    }
+                }
+                return remaining;
+            }
+        }
+        let after = path.iter().rposition(|entry| Self::is_queue_boundary(entry)).map_or(0, |at| at + 1);
+        let mut items = Vec::new();
+        for entry in &path[after..] {
+            if let Some((id, messages)) = Self::parse_queued_entry(entry)
+                && !dropped.contains(id.as_str())
+            {
+                for (offset, message) in messages {
+                    items.push((id.clone(), offset, message));
+                }
+            }
+        }
+        items
+    }
+
+    // The queue entry by entry: each one's id and its messages, less those a drop named.
+    pub fn queued_entries(&self) -> Vec<(String, Vec<AgentMessage>)> {
+        let mut grouped: Vec<(String, Vec<AgentMessage>)> = Vec::new();
+        for (id, _, message) in self.queued_items() {
+            if let Some(last) = grouped.last_mut().filter(|(last_id, _)| *last_id == id) {
+                last.1.push(message);
+            } else {
+                grouped.push((id, vec![message]));
+            }
+        }
+        grouped
+    }
+
+    // Dropped queued deliveries (expanded with companion voice notices) that share the same queue
+    // window after the previous turn's input boundary, grouped by the first surviving queued
+    // delivery (`"<queue_id>:0"`) that follows them (plus any trailing dropped deliveries).
+    // Used solely by pre-upgrade legacy ACP `in_flight` recovery so a dropped earlier entry with
+    // identical text accounts for its legacy slot instead of letting a fresh report inherit it.
+    pub(crate) fn legacy_dropped_tail(&self) -> (HashMap<String, Vec<AgentMessage>>, Vec<AgentMessage>) {
+        let path = self.path_to_leaf();
+        let dropped = dropped_ids(&path);
+        if dropped.is_empty() {
+            return (HashMap::new(), Vec::new());
+        }
+        let last_reply = path.iter().rposition(|entry| match entry {
+            SessionEntry::Message { message: AgentMessage::Assistant(assistant), .. } => {
+                !assistant.request_not_sent
+                    || matches!(
+                        assistant.error_message.as_deref(),
+                        Some(crate::provider::acp_client::TEXT_ONLY_ERROR | crate::provider::acp_client::UNCERTAIN_STEER_ERROR)
+                    )
+            }
+            SessionEntry::Message { message: AgentMessage::ToolResult(_), .. } => true,
+            _ => false,
+        });
+        let scan_start = last_reply
+            .and_then(|reply_idx| path[..reply_idx].iter().rposition(|entry| Self::is_queue_boundary(entry)).map(|at| at + 1))
+            .unwrap_or(0);
+        let mut before_steer_id: HashMap<String, Vec<AgentMessage>> = HashMap::new();
+        let mut pending_dropped: Vec<AgentMessage> = Vec::new();
+        for entry in &path[scan_start..] {
+            if let Some((id, messages)) = Self::parse_queued_entry(entry) {
+                if dropped.contains(id.as_str()) {
+                    for (_, message) in messages {
+                        let notice = crate::agent::queued_voice_notice(&message);
+                        pending_dropped.push(message);
+                        if let Some(notice) = notice {
+                            pending_dropped.push(notice);
+                        }
+                    }
+                } else if !pending_dropped.is_empty()
+                    && let Some((first_offset, _)) = messages.first()
+                {
+                    before_steer_id
+                        .entry(format!("{id}:{first_offset}"))
+                        .or_default()
+                        .append(&mut pending_dropped);
+                }
+            }
+        }
+        (before_steer_id, pending_dropped)
     }
 
     // The header and every entry as file text. Unknown entries are written back as they were read.
@@ -1083,16 +1416,25 @@ impl Session {
         context
     }
 
-    // Each context entry with the messages it gives the model once context edits are applied
-    // (session-manager.ts:548-575). State-only entries and omitted ones give none. Compaction
-    // works on this form: it needs to know which entry each message came from.
-    pub fn projection(&self) -> Vec<ProjectedEntry<'_>> {
-        let context_entries = self.context_entries();
-        // The latest context edit for each target, among the entries in context.
+    fn project_entries<'a>(context_entries: Vec<&'a SessionEntry>, branch: &[&'a SessionEntry]) -> Vec<ProjectedEntry<'a>> {
+        // Chronological branch positions, used to mark retained assistant messages whose preceding
+        // prefix was altered by a later compaction or an earlier-targeted ContextEdit so Anthropic
+        // never replays a thinking signature bound to the old prefix.
+        let branch_pos: HashMap<&str, usize> = branch.iter().enumerate().map(|(i, entry)| (entry.id(), i)).collect();
+        let compaction_pos = context_entries
+            .first()
+            .filter(|entry| matches!(entry, SessionEntry::Compaction { .. }))
+            .and_then(|entry| branch_pos.get(entry.id()).copied());
+        // The latest context edit for each target, among the entries in context, plus active
+        // `(target_pos, edit_pos)` spans for prefix-alteration tracking.
         let mut edits: HashMap<&str, &Option<ContextReplacement>> = HashMap::new();
+        let mut edit_spans: Vec<(usize, usize)> = Vec::new();
         for entry in &context_entries {
             if let SessionEntry::ContextEdit { target_id, replacement, .. } = entry {
                 edits.insert(target_id.as_str(), replacement);
+                if let (Some(&t_pos), Some(&e_pos)) = (branch_pos.get(target_id.as_str()), branch_pos.get(entry.id())) {
+                    edit_spans.push((t_pos, e_pos));
+                }
             }
         }
         context_entries
@@ -1101,7 +1443,7 @@ impl Session {
             .map(|(position, source)| {
                 // An older compaction can sit inside the newest one's kept range. Only the newest,
                 // at the front, contributes its snapshot and summary.
-                let messages = if position > 0 && matches!(source, SessionEntry::Compaction { .. }) {
+                let mut messages = if position > 0 && matches!(source, SessionEntry::Compaction { .. }) {
                     Vec::new()
                 } else {
                     let messages = entry_context_messages(source);
@@ -1111,9 +1453,59 @@ impl Session {
                         Some(Some(replacement)) => messages.into_iter().map(|message| apply_replacement(message, replacement)).collect(),
                     }
                 };
+                if let Some(&a_pos) = branch_pos.get(source.id()) {
+                    let altered = compaction_pos.is_some_and(|c_pos| a_pos < c_pos)
+                        || edit_spans.iter().any(|&(t_pos, e_pos)| t_pos <= a_pos && a_pos < e_pos);
+                    if altered {
+                        for message in &mut messages {
+                            if let AgentMessage::Assistant(assistant) = message {
+                                assistant.prefix_altered = true;
+                            }
+                        }
+                    }
+                }
                 ProjectedEntry { source, messages }
             })
             .collect()
+    }
+
+    // Each context entry with the messages it gives the model once context edits are applied
+    // (session-manager.ts:548-575). State-only entries and omitted ones give none. Compaction
+    // works on this form: it needs to know which entry each message came from.
+    pub fn projection(&self) -> Vec<ProjectedEntry<'_>> {
+        let branch = self.path_to_leaf();
+        Self::project_entries(self.context_entries(), &branch)
+    }
+
+    // Preview the exact message list `context().messages` will produce once a compaction entry
+    // with `(summary, first_kept_entry_id, tokens_before)` is appended at the current leaf.
+    #[allow(dead_code)]
+    pub(crate) fn context_after_compaction(&self, base: EntryBase, summary: String, first_kept_entry_id: String, tokens_before: u64) -> Vec<AgentMessage> {
+        let synthetic = SessionEntry::Compaction {
+            base,
+            summary,
+            first_kept_entry_id: first_kept_entry_id.clone(),
+            tokens_before,
+            details: None,
+            usage: None,
+            from_hook: Some(false),
+            system_message: None,
+        };
+        let path = self.path_to_leaf();
+        let mut entries: Vec<&SessionEntry> = vec![&synthetic];
+        let mut found_first_kept = false;
+        for entry in &path {
+            if entry.id() == first_kept_entry_id {
+                found_first_kept = true;
+            }
+            let is_system_message = matches!(entry, SessionEntry::Message { message: AgentMessage::System(_), .. });
+            if found_first_kept && !is_system_message {
+                entries.push(entry);
+            }
+        }
+        let mut branch_with_comp = path;
+        branch_with_comp.push(&synthetic);
+        Self::project_entries(entries, &branch_with_comp).into_iter().flat_map(|entry| entry.messages).collect()
     }
 
     // What the model sees at the leaf, with the thinking level and model in force there
@@ -1139,6 +1531,19 @@ impl Session {
         usage: Option<Usage>,
     ) -> io::Result<String> {
         let base = self.next_base();
+        self.append_compaction_with_base(base, summary, first_kept_entry_id, tokens_before, details, from_hook, usage)
+    }
+
+    pub(crate) fn append_compaction_with_base(
+        &mut self,
+        base: EntryBase,
+        summary: String,
+        first_kept_entry_id: String,
+        tokens_before: u64,
+        details: Option<Value>,
+        from_hook: Option<bool>,
+        usage: Option<Usage>,
+    ) -> io::Result<String> {
         let model_messages = to_model_messages(&self.context().messages, self.header.notice_token.as_deref());
         let system_message = current_system_message(&model_messages).map(|mut system| {
             // This boundary retires legacy direction before retained-system APIs can replay it.
@@ -1179,10 +1584,10 @@ pub fn entry_context_messages(entry: &SessionEntry) -> Vec<AgentMessage> {
     let ms_of = |timestamp: &str| clock::ms_from_iso(timestamp).unwrap_or(0);
     match entry {
         SessionEntry::Custom { base, custom_type, data: Some(data) } if custom_type == crate::intent_review::RECORD => vec![AgentMessage::Custom(CustomMessage {
-            custom_type: custom_type.clone(), origin: InputOrigin::Harness { name: custom_type.clone() }, content: TextOrBlocks::Text(crate::intent_review::line(data)), display: true, details: Some(data.clone()), timestamp: ms_of(&base.timestamp),
+            custom_type: custom_type.clone(), origin: InputOrigin::Harness { name: custom_type.clone() }, content: TextOrBlocks::Text(crate::intent_review::line(data)), display: true, details: Some(data.clone()), timestamp: ms_of(&base.timestamp), steer_id: None,
         })],
         SessionEntry::Message { message, .. } => vec![message.clone()],
-        SessionEntry::CustomMessage { base, custom_type, content, origin, details, display } => {
+        SessionEntry::CustomMessage { base, custom_type, content, origin, details, display, steer_id } => {
             vec![AgentMessage::Custom(CustomMessage {
                 custom_type: custom_type.clone(),
                 origin: origin.clone(),
@@ -1190,6 +1595,7 @@ pub fn entry_context_messages(entry: &SessionEntry) -> Vec<AgentMessage> {
                 display: *display,
                 details: details.clone(),
                 timestamp: ms_of(&base.timestamp),
+                steer_id: steer_id.clone(),
             })]
         }
         SessionEntry::BranchSummary { base, from_id, summary, .. } if !summary.is_empty() => {
@@ -1253,4 +1659,82 @@ fn apply_replacement(message: AgentMessage, replacement: &ContextReplacement) ->
         }
         other => other,
     }
+}
+
+// A session's file to the trash, with its provider records and inbox beside it; a socket a
+// piccosta that died left there goes. The session's own file goes last, so a piccosta stopped
+// partway leaves the session listed where it was. When one can't go, the ones already moved come
+// back; nothing is ever deleted outright. Output: Ok when they all went, else what happened, naming
+// any file that couldn't come back and where it is.
+pub(crate) fn trash_session(path: &Path) -> Result<(), String> {
+    let target = crate::tools::paths::canonical(path);
+    let _ownership = crate::runtime::deletion_guard(path)?;
+    crate::ipc::remove(path);
+    let [sidecar, journal_lock] = crate::provider::claude::sidecars(path);
+    let hook_file = crate::provider::agy::hook_file_for(path);
+    let hook_ack = crate::provider::agy::hook_ack_file_for(&hook_file);
+    let beside = [sidecar, journal_lock, crate::provider::acp_client::sidecar(path), crate::provider::agy::sidecar(path), hook_file, hook_ack, crate::runtime::inbox_path(path),
+        PathBuf::from(format!("{}{}", path.display(), crate::runtime::OWNERSHIP_SUFFIX))];
+    let mut moved: Vec<(&Path, (PathBuf, PathBuf))> = Vec::new();
+    for file in beside.iter().map(|file| file.as_path()).filter(|file| file.exists()).chain(std::iter::once(path)) {
+        let Some(went) = trash(file) else {
+            let stuck: Vec<String> = moved
+                .into_iter()
+                .filter_map(|(file, (into, info))| match std::fs::rename(&into, file) {
+                    Ok(()) => std::fs::remove_file(&info).err().map(|_| format!("{} has a stale trash entry {}", file.display(), info.display())),
+                    Err(error) => Some(format!("{} is in the trash as {} ({error})", file.display(), into.display())),
+                })
+                .collect();
+            let left = if stuck.is_empty() { String::new() } else { format!(", but {}", stuck.join(", and ")) };
+            return Err(format!("Could not move {} to the trash; it's left where it was{left}.", path.display()));
+        };
+        moved.push((file, went));
+    }
+    // Only a completed deletion loses its schedules. A failed move leaves them available in the
+    // session that stayed put; a deleted session has nowhere left for the user to run /timer off.
+    crate::tools::checkin::cancel_all(&crate::config::agent_dir(), &target, true)
+        .map_err(|error| format!("Moved {} to the trash, but could not cancel its timers: {error}", path.display()))
+}
+
+// Move a file to the user's trash the way the freedesktop spec has it ($XDG_DATA_HOME/Trash), so a
+// file manager shows it and can put it back: the file goes into files/, and info/ gets a
+// <name>.trashinfo saying where it came from and when. The info file is claimed first with
+// create_new, as the spec asks, so two deletes never take one name; a name already taken gets .2,
+// .3 and so on. Output: where the file and its info file went, or None when it's still where it
+// was. It is when the rename would cross file systems (the spec's per-volume trash folders aren't
+// done) or the trash can't be written.
+fn trash(file: &Path) -> Option<(PathBuf, PathBuf)> {
+    let trash = crate::config::data_home().join("Trash");
+    let (Ok(path), Some(name)) = (std::path::absolute(file), file.file_name()) else { return None };
+    let url = url::Url::from_file_path(&path).ok()?;
+    // The spec has the trash readable by its owner only.
+    if ["files", "info"].iter().any(|folder| crate::platform::private_dir(&trash.join(folder)).is_err()) {
+        return None;
+    }
+    // Path is percent-encoded as in a URL; the date is local time, to the second.
+    let info_text = format!("[Trash Info]\nPath={}\nDeletionDate={}\n", url.path(), &crate::clock::local_now().0[..19]);
+    for number in 1.. {
+        let mut slot = name.to_os_string();
+        if number > 1 {
+            slot.push(format!(".{number}"));
+        }
+        let into = trash.join("files").join(&slot);
+        slot.push(".trashinfo");
+        let info = trash.join("info").join(slot);
+        if into.exists() {
+            continue;
+        }
+        let mut claim = match std::fs::OpenOptions::new().write(true).create_new(true).open(&info) {
+            Ok(claim) => claim,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        };
+        if claim.write_all(info_text.as_bytes()).is_ok() && std::fs::rename(&path, &into).is_ok() {
+            return Some((into, info));
+        }
+        // An info file with no file behind it would show in the trash as a ghost.
+        let _ = std::fs::remove_file(&info);
+        return None;
+    }
+    None
 }

@@ -16,6 +16,8 @@ pub(crate) const TERM_GRACE: Duration = Duration::from_secs(5);
 const STDERR_TAIL: usize = 4096;
 pub(super) struct Child {
     pub(super) pid: u32,
+    #[cfg(target_os = "linux")]
+    own_group: bool,
     pub(super) status: Option<ExitStatus>,
     pub(super) stdin: Option<ChildStdin>,
     pub(super) stdout: BufReader<ChildStdout>,
@@ -29,14 +31,25 @@ pub(super) struct Child {
 impl Child {
     // Start an owned child in the command's directory and environment. Parent death and Drop both
     // end it; a failed pipe setup kills and reaps the process before returning the error.
-    pub(super) fn start(mut command: std::process::Command) -> Result<Self, String> {
+    pub(super) fn start(mut command: std::process::Command, own_group: bool) -> Result<Self, String> {
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        // An ACP agent can run tools itself. Give them a group we can stop with their owner.
+        #[cfg(target_os = "linux")]
+        if own_group {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = own_group;
         crate::proc::parent_death(&mut command);
         let mut process = command.spawn().map_err(|error| error.to_string())?;
-        let child = Self::new(process.id(), process.stdin.take(), process.stdout.take(), process.stderr.take(), Vec::new()).map_err(|error| {
+        #[allow(unused_mut)]
+        let mut child = Self::new(process.id(), process.stdin.take(), process.stdout.take(), process.stderr.take(), Vec::new()).map_err(|error| {
             let _ = process.kill().and_then(|()| process.wait());
             error.to_string()
         })?;
+        #[cfg(target_os = "linux")]
+        { child.own_group = own_group; }
         #[cfg(not(target_os = "linux"))]
         {
             crate::proc::attach(child.pid).map_err(|error| error.to_string())?;
@@ -73,6 +86,8 @@ impl Child {
         }));
         Ok(Self {
             pid,
+            #[cfg(target_os = "linux")]
+            own_group: false,
             status: None,
             stdin: Some(stdin),
             stdout: BufReader::new(stdout),
@@ -87,6 +102,12 @@ impl Child {
     pub(super) async fn wait(&mut self) -> std::io::Result<ExitStatus> {
         if let Some(status) = self.status {
             return Ok(status);
+        }
+        #[cfg(target_os = "linux")]
+        if self.own_group {
+            // End the agent's helpers before reaping the leader and releasing its group ID.
+            crate::proc::exited(self.pid).await?;
+            crate::proc::kill_group(self.pid, crate::proc::KILL);
         }
         let status = crate::proc::wait(self.pid).await?;
         self.status = Some(status);
@@ -167,6 +188,9 @@ impl Child {
 
 impl Drop for Child {
     fn drop(&mut self) {
+        // If wait hasn't reaped our leader, this group number still belongs to our child.
+        #[cfg(target_os = "linux")]
+        if self.own_group && self.status.is_none() { crate::proc::kill_group(self.pid, crate::proc::KILL); }
         #[cfg(not(target_os = "linux"))]
         {
             crate::proc::signal_group(self.pid, crate::proc::KILL);

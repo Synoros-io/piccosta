@@ -9,7 +9,7 @@ use std::{collections::HashMap, fs, path::{Path, PathBuf}, sync::{Arc, Mutex, We
 // The service and runtimes look once a second, like the manager's lane watcher. Failed deliveries
 // start with the service's restart interval and back off to five minutes.
 pub const POLL: Duration = Duration::from_secs(1);
-pub(crate) const RETRY_MS: i64 = crate::manager::RESTART_SECONDS as i64 * 1_000;
+pub(crate) const RETRY_MS: i64 = crate::service::RESTART_SECONDS as i64 * 1_000;
 pub(crate) const RETRY_MAX_MS: i64 = 5 * 60 * 1_000;
 // Give delivery the same grace as stopping a runtime. Receipts make a late worker safe to retry;
 // expiry also releases a claim whose final store write failed while its dispatcher stayed alive.
@@ -243,8 +243,7 @@ fn deliver(agent_dir: &Path, claimed: Checkin) -> Result<(), String> {
         })
     } else {
         let text = format!("[{}, checkin {}]\n{}", crate::clock::iso_from_ms(crate::clock::now_ms()), claimed.id, claimed.text);
-        let launch = crate::manager::checkin_launch(agent_dir, &claimed.file);
-        crate::runtime::deliver_checkin(&claimed.file, &id, &crate::message::UserMessage::new(&text, Vec::new(), crate::message::InputOrigin::Checkin), launch.as_ref().map(|(cwd, log)| (cwd.as_path(), log.as_path()))).map(|()| crate::runtime::TimerOutcome::Delivered)
+        crate::runtime::deliver_checkin(&claimed.file, &id, &crate::message::UserMessage::new(&text, Vec::new(), crate::message::InputOrigin::Checkin)).map(|()| crate::runtime::TimerOutcome::Delivered)
     };
     store(agent_dir, |timers| {
         let now = crate::clock::now_ms();

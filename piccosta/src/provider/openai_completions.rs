@@ -402,7 +402,7 @@ fn handle_chunk(chunk: &Value, model: &Model, output: &mut AssistantMessage, bui
     // Reasoning before content: some proxies put both in one delta, and thinking comes first.
     if let Some((field, piece)) = REASONING_FIELDS.iter().find_map(|field| delta.get(*field).and_then(Value::as_str).filter(|text| !text.is_empty()).map(|text| (*field, text))) {
         let index = *building.thinking.get_or_insert_with(|| {
-            output.content.push(Content::Thinking { thinking: String::new(), thinking_signature: Some(field.to_string()), redacted: None });
+            output.content.push(Content::Thinking { thinking: String::new(), thinking_signature: Some(field.to_string()), redacted: None, update: None });
             let index = output.content.len() - 1;
             send(StreamEvent::ThinkingStart { index });
             index
@@ -524,7 +524,13 @@ pub async fn stream(request: &Request<'_>, events: &mpsc::UnboundedSender<Stream
 
 async fn run(request: &Request<'_>, output: &mut AssistantMessage, building: &mut Building, send: &mut dyn FnMut(StreamEvent)) -> Result<(), String> {
     let model = request.model;
-    let body = build_body(model, request.messages, request.session_id, request.thinking_level);
+    let mut body = build_body(model, request.messages, request.session_id, request.thinking_level);
+    if let Some(cap) = request.max_output_tokens {
+        let field = compat_of(model).max_tokens_field;
+        if let Some(cur) = body.get(&field).and_then(Value::as_u64) {
+            body[&field] = cur.min(cap).into();
+        }
+    }
     let url = format!("{}/chat/completions", model.base_url.trim_end_matches('/'));
     let response = super::post_openai(model, url, request.credential, request.session_id, Vec::new(), &body).await?;
     send(StreamEvent::Start);

@@ -13,7 +13,7 @@
 //   imported file's own imports stay as written. A file never imports itself or a context file
 //   already in the prompt, and an import that can't be read keeps its `@` line, so nothing
 //   disappears silently.
-// - The constitution (prompts/constitution.md) goes last, as plain text after the tagged sections,
+// - An optional user-provided constitution file goes last, as plain text after the tagged sections,
 //   once, the same every request, so after the first call it comes from the prompt cache.
 
 use crate::tools::Tool;
@@ -35,15 +35,11 @@ const IMPORT_MAX_BYTES: usize = crate::tools::truncate::DEFAULT_MAX_BYTES;
 // past any such save and well short of the time to the next message.
 const SAVE_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
 
-// The constitution is off unless asked for: benchmarks gave mixed results with it, and it is about
-// 2,200 tokens on every request (2026-11-02). PICCOSTA_CONSTITUTION holds the text itself (how the
-// bench passes it into a sandbox), PICCOSTA_CONSTITUTION_FILE a path to it, or "built-in" for
-// prompts/constitution.md, the text this binary was built with. The `constitution` setting does the
-// same where no variable is set: true for the built-in text, a path for a file.
+// Optional user-supplied constitution, off by default (no built-in constitution ships in the
+// binary). PICCOSTA_CONSTITUTION holds the text itself, PICCOSTA_CONSTITUTION_FILE a path to it,
+// and the `constitution` setting takes a file path where no variable is set.
 const CONSTITUTION_TEXT_ENV: &str = "PICCOSTA_CONSTITUTION";
 const CONSTITUTION_FILE_ENV: &str = "PICCOSTA_CONSTITUTION_FILE";
-const BUILT_IN_CONSTITUTION: &str = include_str!("../prompts/constitution.md");
-const CONSTITUTION_BUILT_IN: &str = "built-in";
 
 pub struct ContextFile {
     pub path: PathBuf,
@@ -215,13 +211,12 @@ fn expand_imports(file: &ContextFile, in_prompt: &[PathBuf], imported: &mut Vec<
 // can't be read is an error: a run that thinks it has a constitution and doesn't is worse.
 pub fn constitution(model_name: &str, setting: Option<&serde_json::Value>) -> Result<Option<String>, String> {
     let file = std::env::var(CONSTITUTION_FILE_ENV).ok().filter(|path| !path.is_empty()).or_else(|| match setting {
-        Some(serde_json::Value::Bool(true)) => Some(CONSTITUTION_BUILT_IN.to_string()),
-        Some(serde_json::Value::String(path)) if !path.is_empty() => Some(path.clone()),
+        Some(serde_json::Value::String(path)) if !path.is_empty() && path != "built-in" => Some(path.clone()),
         _ => None,
     });
     let text = match (std::env::var(CONSTITUTION_TEXT_ENV), file) {
         (Ok(text), _) if !text.trim().is_empty() => text,
-        (_, Some(path)) if path == CONSTITUTION_BUILT_IN => BUILT_IN_CONSTITUTION.to_string(),
+        (_, Some(path)) if path == "built-in" => return Ok(None),
         (_, Some(path)) => std::fs::read_to_string(&path).map_err(|error| format!("constitution {path}: {error}"))?,
         _ => return Ok(None),
     };
@@ -236,7 +231,7 @@ pub struct PromptInputs<'a> {
     pub cwd: &'a Path,
     pub agent_dir: &'a Path,
     pub tools: &'a [Arc<dyn Tool>],
-    // Another agent owns its tools. Keep our instructions, not descriptions of tools it can't call.
+    // For an outside agent `tools` is the MCP list; it gets no separate definitions from us.
     pub external_tools: bool,
     // The agent dir's SYSTEM.md (replaces the preamble, tool list and rules) and APPEND_SYSTEM.md.
     pub custom_prompt: Option<String>,
@@ -251,14 +246,10 @@ pub struct PromptInputs<'a> {
 // The rules: each tool's guidelines in tool order, then piccosta's own, each once.
 fn rules(tools: &[Arc<dyn Tool>]) -> String {
     let mut rules: Vec<&str> = Vec::new();
-    // People watch a session work: a run of tool calls with no word between them reads as a hang.
+    let verify = "Read the code and files a change touches before you make it, and don't guess at what you haven't read. Check your work by running it, say what you checked and what you didn't, and finish the task: don't stop at the first answer that looks right, and when something fails, find out why. What a tool, subagent or other session reports is unchecked until you've checked it";
     let talk = "Talk to the user as you work: before a run of tool calls say in a sentence what you're doing, after it what you found, and when they write mid-task, answer them first";
-    // What Claude Code's own prompt asks and piccosta sends instead of it: read before changing,
-    // check by running, finish the task, and treat what others report as unchecked.
-    let thorough = "Read the code and files a change touches before you make it, and don't guess at what you haven't read. Check your work by running it (build it, run the command, look at the output), and say what you checked and what you didn't. Finish the task: don't stop at the first answer that looks right, and when something fails, find out why. What a tool, subagent or other session reports is unchecked until you've checked it";
-    // Late in long sessions models write notes, reports and plans nobody asked for, and leave them.
-    let files = "Don't create documents (notes, reports, plans, summaries) unless the user asked for one; put what you found in your reply. Delete files you made for your own use before you finish";
-    for rule in tools.iter().flat_map(|tool| tool.prompt_guidelines().iter().copied()).chain([thorough, talk, files]) {
+    let files = "Don't create stray markdown files (NOTES.md, PLAN.md, REPORT.md, SUMMARY.md, HANDOFF.md) unless asked — put findings and plans in your reply, and follow the repo's doc contract (AGENTS.md, direction.md, ledger.md, archive/). Delete temporary files before finishing";
+    for rule in tools.iter().flat_map(|tool| tool.prompt_guidelines().iter().copied()).chain([verify, talk, files]) {
         if !rules.contains(&rule) {
             rules.push(rule);
         }
@@ -275,11 +266,13 @@ pub fn sections(inputs: &PromptInputs) -> IndexMap<String, String> {
         }
         None => {
             raw.insert("preamble".into(), PREAMBLE.into());
-            let listed: Vec<String> =
-                inputs.tools.iter().filter_map(|tool| tool.prompt_snippet().map(|snippet| format!("- {}: {snippet}", tool.name()))).collect();
+            let listed: Vec<_> = inputs.tools.iter().filter_map(|tool| {
+                let snippet = tool.prompt_snippet().map(str::to_owned).or_else(|| inputs.external_tools.then(|| tool.definition().description))?;
+                Some(format!("- {}: {snippet}", tool.name()))
+            }).collect();
             let list = if listed.is_empty() { "(none)".to_string() } else { listed.join("\n") };
-            if !inputs.external_tools { raw.insert("tools".into(), list); }
-            raw.insert("rules".into(), rules(if inputs.external_tools { &[] } else { inputs.tools }));
+            raw.insert("tools".into(), list);
+            raw.insert("rules".into(), rules(inputs.tools));
         }
     }
     if let Some(append) = inputs.append_prompt.as_ref().filter(|text| !text.is_empty()) {
@@ -349,11 +342,20 @@ pub fn context_now(cwd: &Path, agent_dir: &Path) -> Option<Option<String>> {
 // About the last ten 3–5-line ledger entries under the doc contract (2026-11-14).
 const RECENT_MAX_CHARS: usize = 8000;
 
-// The nearest ledger, searched up to /. Output: its dated tail, Some(None) if absent, or None
+// The nearest repo ledger (stopping at the git root and never climbing into an unrelated
+// `$HOME/ledger.md` from another directory) plus the project's piccosta ledger (`ledger_home`),
+// so sessions in repos without a root `ledger.md` still get their project ledger instead of a
+// stale file in `$HOME`. Output: `<project_recent>`, `Some(None)` if both are absent, or `None`
 // to keep held notes after an unreadable or mid-save read.
-pub fn recent_now(cwd: &Path, ledger: &str, held: Option<&str>) -> Option<Option<String>> {
+pub fn recent_now(cwd: &Path, ledger: &str, ledger_home: &Path, held: Option<&str>) -> Option<Option<String>> {
     let mut reads = Reads::default();
+    let git_root = cwd.ancestors().find(|dir| dir.join(".git").exists());
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut parts: Vec<String> = Vec::new();
     for directory in cwd.ancestors() {
+        if git_root.is_none() && home.as_deref() == Some(directory) && cwd != directory {
+            break;
+        }
         let path = directory.join(ledger);
         if let Some(bytes) = reads.read(&path) {
             if reads.unsettled && held.is_some() { return None; }
@@ -367,11 +369,24 @@ pub fn recent_now(cwd: &Path, ledger: &str, held: Option<&str>) -> Option<Option
                     .unwrap_or("[Recent text omitted: no complete line fits; read the file.]"),
                 None => &text,
             };
-            return Some(Some(tagged("project_recent", &format!("{} (as of {date}, the file's last change).\nThis is its most recent part; earlier entries are in the file.\n\n{tail}", path.display()))));
+            parts.push(format!("{} (as of {date}, the file's last change).\nThis is its most recent part; earlier entries are in the file.\n\n{tail}", path.display()));
+            break;
         }
         if !reads.failures.is_empty() { return None; }
+        if git_root == Some(directory) {
+            break;
+        }
     }
-    Some(None)
+    let project_ledger = crate::manager::ledger_view(ledger_home);
+    let project_ledger = project_ledger.trim();
+    if !project_ledger.is_empty() {
+        parts.push(project_ledger.to_string());
+    }
+    if parts.is_empty() {
+        Some(None)
+    } else {
+        Some(Some(tagged("project_recent", &parts.join("\n\n"))))
+    }
 }
 
 // How each context file's part of the project_context section ends.

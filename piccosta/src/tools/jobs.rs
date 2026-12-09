@@ -176,6 +176,8 @@ struct RunningJob {
     started: Instant,
     log_path: PathBuf,
     kill: CancellationToken,
+    // Python jobs cancel a cell, not a PID that the next cell can already be using.
+    signal_pid: bool,
     kill_reason: Arc<Mutex<Option<String>>>,
     silent: Arc<AtomicBool>,
 }
@@ -331,7 +333,9 @@ impl Jobs {
             job.silent.store(true, Ordering::SeqCst);
         }
         job.kill.cancel();
-        self.kill_group(job.pid);
+        if job.signal_pid {
+            self.kill_group(job.pid);
+        }
     }
 
     // Kill every running job. Silent kills send no message: used when nothing is left to tell.
@@ -378,10 +382,11 @@ impl Jobs {
     // With no spill file at all (none could be made in the job directory) the log is the null
     // device: the job still runs, is listed, survives /restart and sends its message with the
     // output tail, and the log path it gives says that nothing more was kept.
-    pub fn start(&self, session_tag: &str, command: &str, pid: u32, kill: CancellationToken, started: Instant, spill: Option<(PathBuf, std::fs::File)>) -> Job {
+    #[allow(clippy::too_many_arguments)]
+    pub fn start(&self, session_tag: &str, command: &str, pid: u32, kill: CancellationToken, started: Instant, spill: Option<(PathBuf, std::fs::File)>, signal_pid: bool) -> Job {
         let Some((spill_path, log)) = spill else {
             let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-            return self.list(id, pid, command, started, PathBuf::from(NO_LOG), std::fs::File::options().append(true).open(NO_LOG).ok(), kill);
+            return self.list(id, pid, command, started, PathBuf::from(NO_LOG), std::fs::File::options().append(true).open(NO_LOG).ok(), kill, signal_pid);
         };
         // The spill name leaves the session's cleanup list only once it's gone or is the log itself;
         // a name the unlink couldn't remove is still cleaned up when the session ends.
@@ -394,12 +399,12 @@ impl Jobs {
                     if std::fs::remove_file(&spill_path).is_ok() {
                         untrack(&spill_path);
                     }
-                    return self.list(id, pid, command, started, path, Some(log), kill);
+                    return self.list(id, pid, command, started, path, Some(log), kill, signal_pid);
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(_) => {
                     untrack(&spill_path);
-                    return self.list(id, pid, command, started, spill_path, Some(log), kill);
+                    return self.list(id, pid, command, started, spill_path, Some(log), kill, signal_pid);
                 }
             }
         }
@@ -407,13 +412,13 @@ impl Jobs {
 
     // List a job as running. Output: its handle, holding its open log.
     #[allow(clippy::too_many_arguments)]
-    fn list(&self, id: u64, pid: u32, command: &str, started: Instant, log_path: PathBuf, log: Option<std::fs::File>, kill: CancellationToken) -> Job {
+    fn list(&self, id: u64, pid: u32, command: &str, started: Instant, log_path: PathBuf, log: Option<std::fs::File>, kill: CancellationToken, signal_pid: bool) -> Job {
         let kill_reason = Arc::new(Mutex::new(None));
         let silent = Arc::new(AtomicBool::new(false));
-        let running = RunningJob { pid, command: command.to_string(), started, log_path: log_path.clone(), kill, kill_reason: kill_reason.clone(), silent: silent.clone() };
+        let running = RunningJob { pid, command: command.to_string(), started, log_path: log_path.clone(), kill, signal_pid, kill_reason: kill_reason.clone(), silent: silent.clone() };
         self.running.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(id, running);
         let log_lost = (log.is_none() || log_path == Path::new(NO_LOG)).then(|| "it couldn't be opened".to_string());
-        Job { id, pid, log_path, log, log_lost, kill_reason, silent, started }
+        Job { id, pid, log_path, log, log_lost, kill_reason, silent, started, details: serde_json::Map::new() }
     }
 
     // /restart: take the running jobs out of this session, so its end doesn't kill them, and hand
@@ -443,7 +448,7 @@ impl Jobs {
         let log = std::fs::OpenOptions::new().create(true).append(true).open(&handed.log_path).ok();
         self.next_id.fetch_max(handed.id + 1, Ordering::SeqCst);
         let started = Instant::now().checked_sub(Duration::from_millis(handed.elapsed_ms)).unwrap_or_else(Instant::now);
-        self.list(handed.id, handed.pid, &handed.command, started, handed.log_path.clone(), log, kill)
+        self.list(handed.id, handed.pid, &handed.command, started, handed.log_path.clone(), log, kill, true)
     }
 
     // Input: a job whose command ended, the command, its output tail and how it ended. Closes the
@@ -495,6 +500,7 @@ impl Jobs {
         }
         details.insert("durationMs".into(), (elapsed.as_millis() as u64).into());
         details.insert("logPath".into(), job.log_path.display().to_string().into());
+        details.append(&mut job.details);
         let _ = self.notices.send(CustomMessage {
             custom_type: NOTICE_TYPE.to_string(),
             origin: crate::message::InputOrigin::JobReport { id: job.id },
@@ -502,6 +508,7 @@ impl Jobs {
             display: true,
             details: Some(serde_json::Value::Object(details)),
             timestamp: crate::clock::now_ms(),
+            steer_id: None,
         });
     }
 }
@@ -519,6 +526,8 @@ pub struct Job {
     silent: Arc<AtomicBool>,
     // When the command began, for the duration in its message.
     pub started: Instant,
+    // More for its message's details: a python cell's calls since it moved to the background.
+    pub details: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Job {

@@ -106,15 +106,19 @@ pub fn shell_setup(command: &mut std::process::Command, read_only: bool) {
 
 pub fn parent_death(command: &mut std::process::Command) {
     #[cfg(target_os = "linux")]
-    {
-        let parent = std::process::id();
-        // SAFETY: raw system calls only in the forked child.
-        unsafe { command.pre_exec(move || {
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-            if libc::getppid() as u32 != parent { return Err(std::io::Error::other("piccosta ended")); }
-            Ok(())
-        }); }
-    }
+    parent_death_signal(command, libc::SIGKILL);
     #[cfg(target_os = "macos")]
     own_group(command);
+}
+
+// Linux signals this child on parent death. Use TERM for a command that closes its own carrier.
+#[cfg(target_os = "linux")]
+pub fn parent_death_signal(command: &mut std::process::Command, signal: i32) {
+    let parent = std::process::id();
+    // SAFETY: raw system calls only in the forked child.
+    unsafe { command.pre_exec(move || {
+        if libc::prctl(libc::PR_SET_PDEATHSIG, signal) != 0 { return Err(std::io::Error::last_os_error()); }
+        if libc::getppid() as u32 != parent { return Err(std::io::Error::from_raw_os_error(libc::ESRCH)); }
+        Ok(())
+    }); }
 }

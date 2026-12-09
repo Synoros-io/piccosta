@@ -138,7 +138,7 @@ async fn run_print(args: cli::Args) -> Result<ExitCode, String> {
     // failure to write the session is the run's error.
     let failed = std::rc::Rc::new(std::cell::RefCell::new(None));
     let failure = failed.clone();
-    let (commands, task) = piccosta::runtime::spawn(host.clone(), agent, tool_shared, true, true, move |done| {
+    let (commands, task, _) = piccosta::runtime::spawn(host.clone(), agent, tool_shared, true, true, move |done| {
         if let Err(error) = done.result {
             failure.borrow_mut().get_or_insert(error);
         }
@@ -160,7 +160,6 @@ async fn run_print(args: cli::Args) -> Result<ExitCode, String> {
     });
     drop(commands);
     let agent = task.await.map_err(|error| error.to_string())?;
-    piccosta::voice::shutdown(false).await;
     // The last answer's Claude query waits for a next message that won't come here.
     piccosta::provider::shutdown().await;
     if let Some(code) = signalled.get() {
@@ -174,9 +173,8 @@ async fn run_print(args: cli::Args) -> Result<ExitCode, String> {
     if !json && !team.models.is_empty() {
         let mut speaker = String::new();
         let history = agent.session.context().messages;
-        for (index, message) in history.iter().enumerate().skip(before) {
+        for message in history.iter().skip(before) {
             let AgentMessage::Assistant(reply) = message else { continue };
-            if piccosta::voice::is_voice_turn(&history[..index]) && piccosta::voice::is_silent(reply) { continue; }
             let model = format!("{}/{}", reply.provider, reply.model);
             if model != speaker {
                 write_line(&format!("\n── {model} ──"));
@@ -213,9 +211,9 @@ async fn run_print(args: cli::Args) -> Result<ExitCode, String> {
     // after the model's answer starts another turn when it ends, and the model's reply to that
     // news (often "nothing to do") would otherwise be all a subagent's parent gets.
     let since_prompt = messages.iter().rposition(|message| matches!(message, AgentMessage::User(_))).map_or(0, |prompt| prompt + 1);
-    for (index, message) in messages.iter().enumerate().skip(since_prompt) {
+    for message in messages.iter().skip(since_prompt) {
         let AgentMessage::Assistant(reply) = message else { continue };
-        if reply.stop_reason == StopReason::ToolUse || piccosta::voice::is_voice_turn(&messages[..index]) && piccosta::voice::is_silent(reply) { continue }
+        if reply.stop_reason == StopReason::ToolUse { continue }
         reply.content.iter().for_each(|block| if let Content::Text { text, .. } = block { write_line(text) });
     }
     if answer.stop_reason == StopReason::Length {
@@ -231,7 +229,44 @@ fn main() -> ExitCode {
     // An image /restart started: what it inherited closes on exec before anything can spawn.
     #[cfg(unix)]
     if std::env::args_os().any(|argument| argument == "--restore") { piccosta::tools::reaper::inherit(); }
+    // The session host sets its own environment, the same however it was started, before any
+    // thread can read it (service.rs).
+    let arguments: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if arguments.first().is_some_and(|argument| argument == "service") && arguments.iter().skip(1).all(|argument| argument == "--restore") {
+        piccosta::service::settle_environment();
+    }
     run()
+}
+
+// The desktop application is the program beside this one's own executable, resolved through
+// any link that named it, so a piccosta and its window come from the same build. It replaces this
+// process, keeping the terminal it was started from.
+fn desktop(arguments: impl Iterator<Item = std::ffi::OsString>) -> ExitCode {
+    let window = std::env::current_exe()
+        .and_then(|path| path.canonicalize())
+        .map(|path| path.with_file_name(format!("piccosta-desktop{}", std::env::consts::EXE_SUFFIX)));
+    let window = match window {
+        Ok(window) if window.is_file() => window,
+        Ok(window) => {
+            eprintln!("piccosta: the desktop application isn't installed beside this piccosta: {} isn't there", window.display());
+            return ExitCode::FAILURE;
+        }
+        Err(error) => {
+            eprintln!("piccosta: can't find this piccosta's own path: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut command = std::process::Command::new(&window);
+    command.args(arguments);
+    #[cfg(unix)]
+    let error = std::os::unix::process::CommandExt::exec(&mut command);
+    #[cfg(not(unix))]
+    let error = match command.status() {
+        Ok(status) => return status.code().and_then(|code| u8::try_from(code).ok()).map_or(ExitCode::FAILURE, ExitCode::from),
+        Err(error) => error,
+    };
+    eprintln!("piccosta: {}: {error}", window.display());
+    ExitCode::FAILURE
 }
 
 #[tokio::main]
@@ -240,6 +275,12 @@ async fn run() -> ExitCode {
     if std::env::var_os(piccosta::tools::reaper::REAPER_ENV).is_some() {
         piccosta::tools::reaper::run();
         return ExitCode::SUCCESS;
+    }
+    // `piccosta desktop [ARGS]`: the desktop application, before any model startup. Arguments
+    // pass through as the program got them, not as UTF-8.
+    let mut raw = std::env::args_os().skip(1);
+    if raw.next().is_some_and(|argument| argument == "desktop") {
+        return desktop(raw);
     }
     // Each account's model list, fetched again in the background (model.rs); a start with no list
     // kept that reads waits for them, and says what went wrong. The terminal UI shows that too.
@@ -252,6 +293,51 @@ async fn run() -> ExitCode {
             Err(error) => { eprintln!("piccosta: {error}"); ExitCode::FAILURE }
         };
     }
+    // Another node's piccosta asking about this one's sessions (remote.rs): no model startup, and
+    // never a prompt. --json (what it speaks anyway) makes a piccosta older than this refuse the
+    // line, where `remote` alone would be a prompt to its model.
+    if arguments.first().is_some_and(|arg| arg == "remote") && arguments.iter().skip(1).all(|arg| arg == "--json") {
+        return piccosta::remote::serve().await.map_or_else(|error| { eprintln!("piccosta: {error}"); ExitCode::FAILURE }, |()| ExitCode::SUCCESS);
+    }
+    // `piccosta mcp [--session FILE]`: the session's own tools for external agents (mcp.rs).
+    // Explicit `--session FILE` always wins; bare `piccosta mcp` binds only when both
+    // `PICCOSTA_MCP_BRIDGE=1` and `PICCOSTA_SESSION_FILE` are set (else serves zero tools).
+    if arguments.first().is_some_and(|arg| arg == "mcp") {
+        let session_file: Option<std::path::PathBuf> = match arguments.as_slice() {
+            [_, flag, file] if flag == "--session" => Some(file.into()),
+            [_] => {
+                let bridged = std::env::var(piccosta::provider::agy::MCP_BRIDGE_ENV).ok().as_deref() == Some("1");
+                bridged
+                    .then(|| std::env::var_os(piccosta::provider::agy::MCP_SESSION_ENV))
+                    .flatten()
+                    .filter(|v| !v.is_empty())
+                    .map(std::path::PathBuf::from)
+            }
+            _ => {
+                eprintln!("piccosta: usage: piccosta mcp [--session FILE]");
+                std::process::exit(2);
+            }
+        };
+        // Tokio's blocking stdio workers can still be in a pipe syscall after the MCP deadline.
+        // This process holds no state; don't wait for those workers if the other end stopped.
+        match piccosta::mcp::serve(session_file).await {
+            Ok(()) => std::process::exit(0),
+            Err(error) => { eprintln!("piccosta: {error}"); std::process::exit(1); }
+        }
+    }
+    // `piccosta agy-hook`: PreInvocation hook for agy-stream. Injects piccosta's system prompt
+    // and compaction/migration checkpoints as real agy SYSTEM_MESSAGE steps (separate from user
+    // messages) only when PICCOSTA_AGY_HOOK_FILE is set; standalone agy gets `{}` immediately.
+    if arguments.first().is_some_and(|arg| arg == "agy-hook") {
+        match piccosta::provider::agy::run_hook() {
+            Ok(()) => std::process::exit(0),
+            Err(error) => { eprintln!("piccosta: {error}"); std::process::exit(1); }
+        }
+    }
+    // Asking the session host about itself needs no model startup, and is never a prompt.
+    if arguments.first().is_some_and(|arg| arg == "service") && arguments.iter().skip(1).any(|arg| arg != "--restore") {
+        return piccosta::service::cli(&arguments[1..]).map_or_else(|error| { eprintln!("piccosta: {error}"); ExitCode::FAILURE }, |()| ExitCode::SUCCESS);
+    }
     // Model setup needs no account login or startup refresh, and must never become a prompt.
     if arguments.first().is_some_and(|arg| arg == "models") {
         return match piccosta::model_add::cli(&arguments[1..]).await {
@@ -259,7 +345,16 @@ async fn run() -> ExitCode {
             Err(error) => { eprintln!("piccosta: {error}"); ExitCode::FAILURE }
         };
     }
-    // Call controls must work without waiting on model discovery (especially push-to-talk up).
+    // Local offline reports (`cache`, `telemetry`) and call controls run without waiting on
+    // provider startup or model discovery.
+    if arguments.first().map(String::as_str) == Some("cache") {
+        print!("{}", piccosta::cache::report(&config::agent_dir(), arguments.get(1).map(String::as_str)));
+        return ExitCode::SUCCESS;
+    }
+    if arguments.first().map(String::as_str) == Some("telemetry") {
+        print!("{}", piccosta::telemetry::report(&config::agent_dir(), &arguments[1..]));
+        return ExitCode::SUCCESS;
+    }
     if arguments.first().is_some_and(|arg| matches!(arg.as_str(), "call" | "hangup" | "voice")) {
         let command = if arguments[0] == "voice" { &arguments[1..] } else { &arguments };
         return piccosta::voice::run(command).await.map_or_else(|error| { eprintln!("piccosta: {error}"); ExitCode::FAILURE }, |()| ExitCode::SUCCESS);
@@ -267,9 +362,18 @@ async fn run() -> ExitCode {
     let args = cli::parse(&arguments);
     let agent_dir = config::agent_dir();
     if !(args.help || args.version) {
-        let waits = !model::has_lists(&agent_dir);
-        let refresh = model::start_refresh(agent_dir.clone());
-        if waits {
+        // The host registers in inventory itself. Starting it (including a private rehearsal)
+        // must not replace the account's offer for `piccosta remote --json`.
+        if arguments.first().is_none_or(|argument| argument != "service") {
+            let offers = agent_dir.clone();
+            tokio::spawn(async move { piccosta::costa::offer(&offers).await });
+        }
+        // A window runs no model: the session host fetches the lists it runs sessions on, as it
+        // starts and on /models refresh. Every other mode runs its own.
+        let window = arguments.first().is_none_or(|argument| argument != "service") && args.mode.is_none() && !args.print && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+        let waits = !window && !model::has_lists(&agent_dir);
+        let refresh = (!window).then(|| model::start_refresh(agent_dir.clone()));
+        if let Some(refresh) = refresh.filter(|_| waits) {
             for problem in refresh.await.into_iter().filter_map(Result::err) {
                 eprintln!("piccosta: {problem}");
             }
@@ -279,22 +383,20 @@ async fn run() -> ExitCode {
         eprintln!("piccosta: {error}");
         ExitCode::FAILURE
     };
-    // `piccosta assistant [flags]` runs the assistant service; `piccosta tell <text>` leaves it a
-    // message.
+    // `piccosta service` runs the session host; `piccosta assistant` has the host run the assistant
+    // (an older unit's ExecStart, which then ends, its work done); `piccosta tell <text>` leaves the
+    // assistant a message.
     match arguments.first().map(String::as_str) {
-        Some("assistant") => return piccosta::manager::run(cli::parse(&arguments[1..])).await.unwrap_or_else(fail),
-        // `piccosta zed [dir]`, `piccosta t3 [dir]`: the GUI, running piccosta as its agent.
-        Some(gui @ ("zed" | "t3")) => return piccosta::gui::open(gui, &arguments[1..]).map_or_else(fail, |()| ExitCode::SUCCESS),
-        // `piccosta cache [hours]`: the prompt-cache misses across sessions (cache.rs).
-        Some("cache") => {
-            print!("{}", piccosta::cache::report(&config::agent_dir(), arguments.get(1).map(String::as_str)));
-            return ExitCode::SUCCESS;
-        }
+        Some("service") => return piccosta::service::run(cli::parse(&arguments[1..])).await.unwrap_or_else(fail),
+        Some("assistant") => return tokio::task::spawn_blocking(|| piccosta::service::ask(serde_json::json!({"do": "assistant"}), piccosta::service::OPEN_WAIT)).await
+            .map_err(|error| error.to_string()).and_then(|answer| answer).map_or_else(fail, |answer| { println!("{answer}"); ExitCode::SUCCESS }),
+        // `piccosta zed [dir]`: Zed, running piccosta as its agent.
+        Some("zed") => return piccosta::gui::open("zed", &arguments[1..]).map_or_else(fail, |()| ExitCode::SUCCESS),
         Some("tell") => {
             let message = piccosta::message::UserMessage::new(&arguments[1..].join(" "), Vec::new(), piccosta::message::InputOrigin::cli("tell"));
             let Some(file) = piccosta::manager::session_file(&config::agent_dir()) else { return fail("no assistant yet: start it with `piccosta assistant`".into()) };
-            // To its runtime; with the service down it waits in its session.
-            return match piccosta::runtime::send(&file, &message, None, None) {
+            // To its runtime; with nothing running it, the session host opens it to answer.
+            return match tokio::task::spawn_blocking(move || piccosta::runtime::send(&file, &message, None, piccosta::service::Caller::Host)).await.map_err(|error| error.to_string()).and_then(|sent| sent) {
                 // Sent all the same, so it isn't a failure to send again.
                 Ok(piccosta::runtime::Sent::Unconfirmed) => {
                     eprintln!("piccosta: sent, not confirmed: the assistant didn't answer in time");

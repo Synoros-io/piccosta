@@ -145,7 +145,8 @@ fn edit_settings(agent_dir: &Path, edit: impl FnOnce(&mut Map<String, Value>)) -
     edit(&mut settings);
     if settings == before { return Ok(()); }
     for (name, value) in settings.iter().filter(|(name, value)| before.get(*name) != Some(*value)) {
-        let value = serde_json::to_string_pretty(value).map_err(|error| failed(&error))?;
+        // Pretty JSON starts at the left margin; a top-level value sits two spaces in.
+        let value = serde_json::to_string_pretty(value).map_err(|error| failed(&error))?.replace('\n', "\n  ");
         if let Some(span) = setting_span(&text, name) { text.replace_range(span, &value); }
         else {
             let at = text[..text.rfind('}').unwrap()].trim_end().len();
@@ -154,6 +155,30 @@ fn edit_settings(agent_dir: &Path, edit: impl FnOnce(&mut Map<String, Value>)) -
     }
     let partial = path.with_extension("json.partial");
     fs::write(&partial, text).and_then(|()| fs::rename(&partial, &path)).map_err(|error| failed(&error))
+}
+
+// Set one setting by dotted path ("remote.costa") in the agent dir's settings.json, or remove it
+// with None so its default applies; everything else in the file stays as it was. For the desktop's
+// settings view, which offers only settings that hold no credentials.
+pub fn set_setting(agent_dir: &Path, dotted: &str, value: Option<Value>) -> Result<(), String> {
+    edit_settings(agent_dir, |settings| {
+        let mut parts: Vec<&str> = dotted.split('.').collect();
+        let Some(last) = parts.pop() else { return };
+        let mut object = settings;
+        for part in parts {
+            let entry = object.entry(part).or_insert_with(|| Value::Object(Map::new()));
+            if !entry.is_object() {
+                if value.is_none() { return; }
+                *entry = Value::Object(Map::new());
+            }
+            let Value::Object(inner) = entry else { return };
+            object = inner;
+        }
+        match value {
+            Some(value) => { object.insert(last.into(), value); }
+            None => { object.remove(last); }
+        }
+    })
 }
 
 // Save a TUI binding where its effective override lives. A project override must not hide
@@ -206,7 +231,9 @@ impl Settings {
                     // A repository cannot pick trusted executables or expose host files.
                     if scope != 0 {
                         object.remove("computer");
+                        object.remove("python");
                         object.remove("clipboard");
+                        object.remove("voice");
                     }
                     deep_merge(&mut settings.merged, &object);
                 }
@@ -312,6 +339,66 @@ impl Settings {
             idle: self.get_bool("compaction.idle").unwrap_or(true),
             idle_min_tokens: token_setting("idleMinTokens", DEFAULT_IDLE_MIN_TOKENS).max(IDLE_MIN_TOKENS_FLOOR),
             cache_seconds: Some(token_setting("cacheSeconds", 0)).filter(|seconds| *seconds > 0),
+            prune: self.compaction_prune(&model_key),
+        }
+    }
+
+    fn compaction_prune(&self, model_key: &str) -> CompactionPruneSettings {
+        let mut out = CompactionPruneSettings::default();
+        let override_at = self
+            .get("compaction.modelOverrides")
+            .and_then(|overrides| overrides.get(model_key))
+            .and_then(|entry| entry.get("pruneAt"))
+            .and_then(Value::as_u64)
+            .filter(|tokens| *tokens > 0);
+        let top_at = self.get_u64("compaction.pruneAt").filter(|tokens| *tokens > 0);
+        if let Some(raw) = self.get("compaction.prune") {
+            let parse_mode = |value: &str| match value {
+                "auto" => CompactionPruneMode::Auto,
+                "curate" => CompactionPruneMode::Curate,
+                _ => CompactionPruneMode::Off,
+            };
+            if let Some(text) = raw.as_str() {
+                out.mode = parse_mode(text);
+            } else if let Some(obj) = raw.as_object() {
+                if let Some(mode) = obj.get("mode").and_then(Value::as_str) {
+                    out.mode = parse_mode(mode);
+                }
+                if let Some(at) = obj.get("at").and_then(Value::as_u64).filter(|tokens| *tokens > 0) {
+                    out.at = Some(at);
+                }
+                if let Some(share) = obj.get("share").and_then(Value::as_f64).filter(|s| *s > 0.1 && *s < 1.0) {
+                    out.share = share;
+                }
+                if let Some(min_tokens) = obj.get("minTokens").and_then(Value::as_u64).filter(|t| *t >= 200) {
+                    out.min_tokens = min_tokens;
+                }
+                if let Some(protect_turns) = obj.get("protectTurns").and_then(Value::as_u64) {
+                    out.protect_turns = protect_turns as usize;
+                }
+                if let Some(head_chars) = obj.get("headChars").and_then(Value::as_u64).filter(|c| *c >= 100) {
+                    out.head_chars = head_chars as usize;
+                }
+                if let Some(tail_chars) = obj.get("tailChars").and_then(Value::as_u64).filter(|c| *c >= 100) {
+                    out.tail_chars = tail_chars as usize;
+                }
+                if let Some(max_note_chars) = obj.get("maxNoteChars").and_then(Value::as_u64).filter(|c| *c >= 200) {
+                    out.max_note_chars = max_note_chars as usize;
+                }
+                if let Some(wait_ms) = obj.get("waitMs").and_then(Value::as_u64) {
+                    out.wait_ms = wait_ms;
+                }
+            }
+        }
+        out.at = override_at.or(out.at).or(top_at);
+        out
+    }
+
+    // `context.*`: FreeHand-style per-turn context meter and self-managed editable context.
+    pub fn context(&self) -> ContextSettings {
+        ContextSettings {
+            meter: self.get_bool("context.meter").unwrap_or(true),
+            editable: self.get_bool("context.editable").unwrap_or(true),
         }
     }
 }
@@ -417,6 +504,51 @@ pub struct RetrySettings {
     pub max_delay_ms: u64,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CompactionPruneMode {
+    Off,
+    Auto,
+    #[default]
+    Curate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CompactionPruneSettings {
+    pub mode: CompactionPruneMode,
+    // Optional Tier 1 pruning threshold (`compaction.prune.at` / `pruneAt`), capped by the
+    // effective Tier 2 `compactAt` so pruning keeps large-window sessions lean before Tier 2.
+    pub at: Option<u64>,
+    // Fraction of effective prune threshold at which background curation launches.
+    pub share: f64,
+    // Minimum estimated tokens for a tool result to be eligible for Tier 1 pruning.
+    pub min_tokens: u64,
+    // Number of most recent complete assistant+tool-result groups always kept verbatim.
+    pub protect_turns: usize,
+    // Head/tail characters kept by deterministic `auto` mode.
+    pub head_chars: usize,
+    pub tail_chars: usize,
+    // Max characters allowed in a single curator replacement note.
+    pub max_note_chars: usize,
+    // Bounded wait (ms) for an already in-flight background curation at threshold.
+    pub wait_ms: u64,
+}
+
+impl Default for CompactionPruneSettings {
+    fn default() -> Self {
+        Self {
+            mode: CompactionPruneMode::Curate,
+            at: None,
+            share: 0.85,
+            min_tokens: 600,
+            protect_turns: 2,
+            head_chars: 1_000,
+            tail_chars: 1_000,
+            max_note_chars: 1_200,
+            wait_ms: 60_000,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct CompactionSettings {
     pub enabled: bool,
@@ -432,4 +564,14 @@ pub struct CompactionSettings {
     // How long the provider's prompt cache lives, in seconds, where piccosta doesn't know it or the
     // user knows better (compaction.cacheSeconds; provider::cache_ttl otherwise).
     pub cache_seconds: Option<u64>,
+    // Tier 1 keep-by-default tool-result pruning before Tier 2 full checkpoint compaction.
+    pub prune: CompactionPruneSettings,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ContextSettings {
+    // Append a one-line context/turn/cost/time meter to the newest tool result (`context.meter`).
+    pub meter: bool,
+    // Expose the `context` tool for self-managed context pruning (`context.editable`).
+    pub editable: bool,
 }

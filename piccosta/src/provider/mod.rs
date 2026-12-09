@@ -9,9 +9,11 @@
 
 pub mod acp_client;
 pub(crate) mod acp_wire;
+pub mod agy;
 mod child;
 pub mod anthropic_messages;
 pub mod google;
+pub mod google_interactions;
 pub mod claude;
 pub mod codex;
 mod codex_ws;
@@ -95,7 +97,10 @@ pub enum StreamEvent {
     // piccosta's session, but none of them may enter our local executor.
     ExternalStart { id: String, name: String, arguments: serde_json::Map<String, Value> },
     ExternalUpdate { id: String, name: String, arguments: serde_json::Map<String, Value>, result: Value },
-    ExternalEnd(crate::message::ToolResultMessage),
+    ExternalStep { content: Vec<crate::message::Content>, results: Vec<crate::message::ToolResultMessage> },
+    // The text taken from `Request::steering` went into the external agent's running turn.
+    ExternalSteered,
+    AcpNote(Value),
 }
 
 // A frontend-neutral offered choice. Keep the agent's opaque IDs, never translate them to bool.
@@ -131,11 +136,26 @@ impl Interaction {
     pub fn auto_allow(&self, automatic: bool) -> Option<Value> {
         (automatic && self.method == "session/request_permission").then(|| self.answer(self.allow().as_deref()))
     }
+    // The answer when nobody can be asked (no frontend: a session an agent opened, or one no window
+    // attends): the agent's allow option when everything is allowed (`automatic`, yolo), else its own
+    // reject option; an elicitation is declined. A reject is a refusal the agent can act on, as it
+    // likes: agy 1.5.15 ends the whole turn on it, as it does on an error (its logs, 2026-11-23: a
+    // `&&` its safety monitor flagged), so for agy only yolo keeps an unattended turn going. Never
+    // an error, which says piccosta failed rather than that the call wasn't allowed.
+    pub fn unattended(&self, automatic: bool) -> Value {
+        if self.method != "session/request_permission" { return serde_json::json!({"action": "decline"}); }
+        let reject = || self.option(&["reject_once", "reject_always"]);
+        self.answer(if automatic { self.allow().or_else(reject) } else { reject() }.as_deref())
+    }
     pub fn title(&self) -> String {
         self.params["message"].as_str().or_else(|| self.params.pointer("/toolCall/title").and_then(Value::as_str)).unwrap_or("Agent permission").into()
     }
     pub fn allow(&self) -> Option<String> {
-        self.params["options"].as_array()?.iter().find(|option| matches!(option["kind"].as_str(), Some("allow_once" | "allow_always")))?["optionId"].as_str().map(str::to_string)
+        self.option(&["allow_once", "allow_always"])
+    }
+    // The id of the first offered option of one of `kinds` (ACP's PermissionOptionKind).
+    fn option(&self, kinds: &[&str]) -> Option<String> {
+        self.params["options"].as_array()?.iter().find(|option| option["kind"].as_str().is_some_and(|kind| kinds.contains(&kind)))?["optionId"].as_str().map(str::to_string)
     }
 }
 pub type Interact = std::sync::Arc<dyn Fn(Interaction) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send>> + Send + Sync>;
@@ -147,15 +167,43 @@ pub fn permission_answer(choice: Option<&str>) -> Value {
     }
 }
 
+// External agent bridges (own their tools, execution loop, and remote conversation).
+pub fn is_external_agent(api: &str) -> bool {
+    matches!(api, acp_client::API | agy::API)
+}
+
 // Close providers together: frontends must not need to know which one owns a session's child.
-pub async fn close(session: &str) -> Result<(), String> {
+pub async fn close(session: &str, explicit: bool) -> Result<(), String> {
+    if explicit {
+        acp_client::stop(session);
+    } else {
+        acp_client::close(session);
+    }
+    agy::close_async(session).await;
+    claude::close(session, explicit).await
+}
+// A session's runtime let go while idle: its Claude Code waits on with the cache it wrote, for the
+// session's next runtime (claude::make_room bounds how many). External agents keep no such cache here.
+pub fn release(session: &str) {
     acp_client::close(session);
-    claude::close(session).await
+    agy::close(session);
 }
 pub async fn shutdown() {
     acp_client::shutdown().await;
+    agy::shutdown().await;
     claude::shutdown().await;
 }
+
+// A steering batch handed to an external ACP agent while a turn runs: the framed prompt text and
+// the canonical user-message fingerprints persisted before the write for crash recovery.
+#[derive(Clone, Debug)]
+pub struct SteerMessage {
+    pub text: String,
+    pub prints: Vec<String>,
+}
+
+// Where a turn hands an external agent the user's messages that came while it runs (Request).
+pub type Steering = std::sync::Arc<tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<SteerMessage>>>;
 
 // One request to a model.
 pub struct Request<'a> {
@@ -174,9 +222,6 @@ pub struct Request<'a> {
     // Idle compaction's summary, asked for at the end of the session's own context (compaction.rs
     // summarize_in_place): the Claude bridge only puts it to the query already holding that context.
     pub in_place: bool,
-    // Whether the session is a manager (the assistant or a project's), whose waiting Claude Code the
-    // bridge's cap on waiting queries never closes.
-    pub manager: bool,
     // pi's `transport` setting, for an API that has a choice (Codex): "auto" (a websocket that
     // sends only new input when it can, SSE when it can't be used), "websocket" (always the full
     // input), "websocket-cached", or "sse".
@@ -195,6 +240,15 @@ pub struct Request<'a> {
     // the model that directory, and keys its records by it).
     pub cwd: &'a std::path::Path,
     pub cancel: CancellationToken,
+    // For an external agent (ACP), which takes the user's messages in the middle of its turn: the
+    // text of each, framed as a turn's prompt frames it, from the turn that took them. None
+    // elsewhere: other providers' steering waits for the next step.
+    pub steering: Option<Steering>,
+    // Optional wire output cap for maintenance requests (compaction/curation), preventing huge
+    // 4M-maxTokens models from requesting multi-million-token outputs on a short checkpoint.
+    pub max_output_tokens: Option<u64>,
+    // Side/background requests read the foreground cache breakpoint without overwriting it.
+    pub readonly_cache_breakpoint: bool,
 }
 
 // The levels a model supports (models.ts:1260-1269): "off" alone for a model that doesn't reason;
@@ -383,6 +437,7 @@ pub fn new_output(model: &Model, api: &str) -> AssistantMessage {
         end_turn: None,
         timestamp: clock::now_ms(),
         duration_ms: None,
+        prefix_altered: false,
     }
 }
 
@@ -402,8 +457,10 @@ pub async fn stream(request: Request<'_>, events: mpsc::UnboundedSender<StreamEv
         "openai-completions" => openai_completions::stream(&request, &events).await,
         "anthropic-messages" => anthropic_messages::stream(&request, &events).await,
         "google-generative-ai" => google::stream(&request, &events).await,
+        google_interactions::API => google_interactions::stream(&request, &events).await,
         claude::PROVIDER => claude::stream(&request, &events).await,
         acp_client::API => acp_client::stream(&request, &events).await,
+        agy::API => agy::stream(&request, &events).await,
         other => {
             let mut output = new_output(request.model, other);
             output.stop_reason = StopReason::Error;

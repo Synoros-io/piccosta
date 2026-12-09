@@ -65,6 +65,9 @@ fn build_body(request: &Request<'_>) -> Value {
                     .content
                     .iter()
                     .filter_map(|block| match block {
+                        // Never replay signed/redacted thinking blocks whose preceding prefix changed
+                        // via compaction or an earlier-targeted ContextEdit (avoids HTTP 400).
+                        Content::Thinking { .. } if assistant.prefix_altered => None,
                         Content::Thinking { thinking_signature: Some(signature), redacted: Some(true), .. } => {
                             Some(json!({"type":"redacted_thinking", "data":signature}))
                         }
@@ -112,8 +115,17 @@ fn build_body(request: &Request<'_>) -> Value {
     let latest = turns.iter().rposition(|turn| turn["role"] == "user").and_then(|turn| {
         turns[turn]["content"].as_array()?.len().checked_sub(1).map(|block| (turn, block))
     });
-    let previous = latest.and_then(|latest| request.session_id.and_then(|session| BREAKPOINTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert((session.into(), model.provider.clone(), model.id.clone()), latest)));
+    let previous = latest.and_then(|latest| {
+        request.session_id.and_then(|session| {
+            let key = (session.into(), model.provider.clone(), model.id.clone());
+            let mut map = BREAKPOINTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if request.readonly_cache_breakpoint {
+                map.get(&key).copied()
+            } else {
+                map.insert(key, latest)
+            }
+        })
+    });
     for (turn, block) in previous.into_iter().chain(latest) {
         if let Some(block) = turns.get_mut(turn).filter(|turn| turn["role"] == "user")
             .and_then(|turn| turn["content"].as_array_mut()).and_then(|blocks| blocks.get_mut(block))
@@ -121,7 +133,8 @@ fn build_body(request: &Request<'_>) -> Value {
             block["cache_control"] = json!({"type":"ephemeral"});
         }
     }
-    let max_tokens = estimate::max_output_tokens(model.context_window, model.max_tokens, &resolved);
+    let estimated_max = estimate::max_output_tokens(model.context_window, model.max_tokens, &resolved);
+    let max_tokens = request.max_output_tokens.map_or(estimated_max, |cap| estimated_max.min(cap));
     let mut body = json!({"model":model.id, "messages":turns, "system":system, "max_tokens":max_tokens, "stream":true});
     if !tools.is_empty() {
         body["tools"] = tools.into();
@@ -213,9 +226,9 @@ fn handle(
             let block = &event["content_block"];
             let content = match block["type"].as_str().unwrap_or_default() {
                 "text" => Content::text(string(block, "text")),
-                "thinking" => Content::Thinking { thinking: string(block, "thinking"), thinking_signature: Some(string(block, "signature")), redacted: None },
+                "thinking" => Content::Thinking { thinking: string(block, "thinking"), thinking_signature: Some(string(block, "signature")), redacted: None, update: None },
                 "redacted_thinking" => {
-                    Content::Thinking { thinking: "[Reasoning redacted]".into(), thinking_signature: Some(string(block, "data")), redacted: Some(true) }
+                    Content::Thinking { thinking: "[Reasoning redacted]".into(), thinking_signature: Some(string(block, "data")), redacted: Some(true), update: None }
                 }
                 "tool_use" => Content::ToolCall {
                     external: false,
@@ -308,4 +321,106 @@ pub async fn stream(request: &Request<'_>, events: &mpsc::UnboundedSender<Stream
     .await;
     super::settle(request, &mut output, result);
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::Credential;
+    use crate::message::{InputOrigin, UserMessage};
+    use crate::model::{Model, ModelCost};
+    use tokio_util::sync::CancellationToken;
+
+    fn test_model() -> Model {
+        Model {
+            id: "claude-sonnet-test".into(),
+            name: "Claude Test".into(),
+            api: API.into(),
+            provider: "anthropic".into(),
+            base_url: "https://api.anthropic.com".into(),
+            interactive_only: false,
+            reasoning: true,
+            input: vec!["text".into()],
+            cost: ModelCost::default(),
+            context_window: 200_000,
+            max_tokens: 64_000,
+            max_input_tokens: None,
+            input_limits: None,
+            headers: None,
+            compat: None,
+            thinking_level_map: None,
+            service_tier: None,
+        }
+    }
+
+    #[test]
+    fn prefix_altered_omits_thinking_and_readonly_breakpoint_preserves_foreground() {
+        let model = test_model();
+        let cred = Credential { key: "test".into(), account_id: None, origin: None, source: "test".into() };
+        let cwd = std::path::PathBuf::from("/tmp");
+        let mut altered_asst = new_output(&model, API);
+        altered_asst.prefix_altered = true;
+        altered_asst.content = vec![
+            Content::Thinking { thinking: "secret".into(), thinking_signature: Some("sig1".into()), redacted: None, update: None },
+            Content::Thinking { thinking: String::new(), thinking_signature: Some("redacted-blob".into()), redacted: Some(true), update: None },
+            Content::Text { text: "visible".into(), text_signature: None },
+        ];
+        let mut fresh_asst = new_output(&model, API);
+        fresh_asst.prefix_altered = false;
+        fresh_asst.content = vec![
+            Content::Thinking { thinking: "fresh".into(), thinking_signature: Some("sig2".into()), redacted: None, update: None },
+            Content::Text { text: "after".into(), text_signature: None },
+        ];
+        let msgs = vec![
+            Message::User(UserMessage::new("u1", vec![], InputOrigin::keyboard())),
+            Message::Assistant(altered_asst),
+            Message::User(UserMessage::new("u2", vec![], InputOrigin::keyboard())),
+            Message::Assistant(fresh_asst),
+            Message::User(UserMessage::new("u3", vec![], InputOrigin::keyboard())),
+        ];
+        let req = Request {
+            model: &model,
+            provider_config: None,
+            interaction: None,
+            interactive: false,
+            elicitation: false,
+            yolo: false,
+            messages: &msgs,
+            credential: &cred,
+            session_id: Some("sess-bp-test"),
+            in_place: false,
+            transport: "sse",
+            thinking_level: "high",
+            session_file: None,
+            fresh_conversation: false,
+            ownership: None,
+            cwd: &cwd,
+            cancel: CancellationToken::new(),
+            steering: None,
+            max_output_tokens: None,
+            readonly_cache_breakpoint: false,
+        };
+        let body = build_body(&req);
+        // Altered assistant keeps only text; fresh assistant retains its thinking block.
+        assert_eq!(body["messages"][1]["content"].as_array().unwrap().len(), 1);
+        assert_eq!(body["messages"][1]["content"][0]["type"], "text");
+        assert_eq!(body["messages"][3]["content"].as_array().unwrap().len(), 2);
+        assert_eq!(body["messages"][3]["content"][0]["type"], "thinking");
+
+        // Now send a longer readonly side request (e.g. background curation) with max_output_tokens cap.
+        let mut side_msgs = msgs.clone();
+        side_msgs.push(Message::User(UserMessage::new("curate", vec![], InputOrigin::keyboard())));
+        let side_req = Request {
+            messages: &side_msgs,
+            max_output_tokens: Some(16_384),
+            readonly_cache_breakpoint: true,
+            ..req
+        };
+        let side_body = build_body(&side_req);
+        assert_eq!(side_body["max_tokens"], 16_384);
+        // Foreground breakpoint must still point to turn 4 (u3), not turn 5 (curate).
+        let key = ("sess-bp-test".to_string(), model.provider.clone(), model.id.clone());
+        let saved = BREAKPOINTS.lock().unwrap().get(&key).copied();
+        assert_eq!(saved, Some((4, 0)));
+    }
 }

@@ -186,21 +186,44 @@ pub fn parse(arguments: &[String]) -> Args {
     args
 }
 
+// The flags of a window's command line (`words`) that shape the runtime a host opens for it, as
+// the host takes them (Host::for_args_at): --yolo, the tools and context files, and the prompt
+// appended, a file's text read here, since a path names a place on this machine and the host may
+// be another. Everything else (which session, where sessions are kept, messages, the window's own
+// flags) is the window's, and doesn't go.
+pub fn session_flags(words: &[String]) -> Vec<String> {
+    let args = parse(words);
+    let mut flags = Vec::new();
+    if args.yolo { flags.push("--yolo".into()); }
+    if args.no_context_files { flags.push("--no-context-files".into()); }
+    if args.no_tools { flags.push("--no-tools".into()); }
+    if let Some(tools) = &args.tools { flags.extend(["--tools".into(), tools.join(",")]); }
+    if !args.exclude_tools.is_empty() { flags.extend(["--exclude-tools".into(), args.exclude_tools.join(",")]); }
+    for prompt in &args.append_prompt {
+        let text = std::fs::read_to_string(prompt).map(|text| text.trim_start_matches('\u{feff}').to_string()).unwrap_or_else(|_| prompt.clone());
+        flags.extend(["--append-system-prompt".into(), text]);
+    }
+    flags
+}
+
 pub const HELP: &str = "piccosta: one agent harness for every model you use
 
 Usage:
   piccosta [options] [messages...]
   piccosta auth status
+  piccosta telemetry [hours] [--json]  Context, pruning, and compaction telemetry across sessions
   piccosta models add <url> [--name n] [--api a] [--key-env VAR | --key-command CMD | --key-stdin]
   piccosta models remove <name>
+  piccosta desktop [arg] The desktop application (piccosta-desktop beside this program)
   piccosta zed [dir]     Zed, with piccosta as its agent
-  piccosta t3 [dir]      T3 Code, with piccosta as its Pi provider
   piccosta assistant     The user's assistant service (the terminal UI starts it with manager.autostart)
   piccosta call [assistant | <id or name>]  Call a session (the assistant by default)
   piccosta hangup        End the call
-  piccosta voice start   Push-to-talk down: run voice.listen for the call
-  piccosta voice stop    Push-to-talk up: deliver the transcript
+  piccosta voice start   Push-to-talk down: start a spoken turn on the call
+  piccosta voice stop    Push-to-talk up: end the turn
   piccosta tell <text>   A message for the assistant
+  piccosta remote [--json]  For another node's piccosta: one JSON request on stdin (attach to
+                         a session, list them, start one)
   piccosta tui           List running terminal UIs and their open sessions (JSON)
   piccosta open <id or name> [--tui <id or pid>]   Open in the sidebar without changing focus
   piccosta restart [--tui <id or pid>]            Restart after running turns, keeping drafts
@@ -209,7 +232,7 @@ Usage:
 Options:
   -p, --print            Answer the message and exit (also when stdin or stdout isn't a terminal)
   --mode <mode>          text, json (the session header, then one event per line), rpc (pi's
-                         protocol, for T3 Code) or acp (for Zed and other editors)
+                         JSON RPC protocol) or acp (for Zed and other editors)
   -m, --model <id>       provider/id, or an id one provider has; provider/id:level sets thinking
   --provider <name>      The provider for a bare --model id
   --thinking <level>     off, minimal, low, medium, high, xhigh, max (also --effort)
@@ -234,8 +257,8 @@ Options:
   -xt, --exclude-tools <a,b>  Every tool but these
   --append-system-prompt <text|file>  Add to the system prompt (repeatable)
   -nc, --no-context-files     Leave AGENTS.md and CLAUDE.md out
-  --yolo                 Run every tool without asking, even in Zed's Ask mode or T3 Code's
-                         Supervised (also --dangerously-skip-permissions,
+  --yolo                 Run every tool without asking, even in Zed's Ask mode or supervised
+                         RPC mode (also --dangerously-skip-permissions,
                          --dangerously-bypass-approvals-and-sandbox); the terminal never asks
   -h, --help             This help
   -v, --version          The version

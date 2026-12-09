@@ -14,8 +14,9 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub type Rows = Vec<Line<'static>>;
 
-// How many rows of a tool's output show while tools are folded, and the most they ever show.
-const TOOL_OPEN_ROWS: usize = 400;
+// The most rows of a notice for the model that show with tools open (ctrl+o): a lane's long report
+// still leaves the conversation around it on the screen.
+const NEWS_OPEN_ROWS: usize = 400;
 // How many rows of a finished tool's output --single prints into the scrollback, where ctrl+o can't
 // open it later: a short command's whole output or a small edit's diff, while a run of calls still
 // leaves the conversation on the screen.
@@ -32,7 +33,8 @@ pub const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦"
 pub enum Block {
     Text(String),
     Thinking(String),
-    Call { id: String, name: String, arguments: Map<String, Value> },
+    // `external`: a call an ACP agent (agy) runs itself, which piccosta only reports.
+    Call { id: String, name: String, arguments: Map<String, Value>, external: bool },
 }
 
 pub fn blocks(message: &AssistantMessage) -> Vec<Block> {
@@ -41,20 +43,36 @@ pub fn blocks(message: &AssistantMessage) -> Vec<Block> {
         .iter()
         .filter_map(|block| match block {
             Content::Text { text, .. } => Some(Block::Text(text.clone())),
+            // A progress update is what the model said to the user, so it reads as its text.
+            Content::Thinking { thinking, update: Some(true), .. } => Some(Block::Text(thinking.clone())),
             Content::Thinking { thinking, .. } => Some(Block::Thinking(thinking.clone())),
-            Content::ToolCall { id, name, arguments, .. } => Some(Block::Call { id: id.clone(), name: name.clone(), arguments: arguments.clone() }),
+            Content::ToolCall { id, name, arguments, external, .. } => Some(Block::Call { id: id.clone(), name: name.clone(), arguments: arguments.clone(), external: *external }),
             Content::Image { .. } => None,
         })
         .collect()
 }
 
-// A tool call's outcome so far.
+// A tool call's outcome so far: what the window has of its output (its diff, for an edit), fetched
+// from its host a screen at a time while it's in view with tools open (attach/view.rs output); how
+// many lines all of it has, whether the host holds more, and where more was last asked from.
 #[derive(Default, Clone)]
 pub struct ToolView {
     pub text: String,
-    pub diff: Option<String>,
+    pub diff: bool,
+    pub lines: usize,
+    pub more: bool,
+    pub asked: Option<usize>,
     pub is_error: bool,
     pub running: bool,
+}
+
+impl ToolView {
+    // A result as its host sends one (attach/view.rs counted): its line count and none of its text.
+    // A running call's output isn't the host's to give until it ends.
+    pub fn counted(details: Option<&Value>, is_error: bool, running: bool) -> Self {
+        let lines = details.and_then(|details| details.get("lines")).and_then(Value::as_u64).unwrap_or(0) as usize;
+        Self { lines, more: lines > 0 && !running, is_error, running, ..Default::default() }
+    }
 }
 
 // What the user chose to see.
@@ -65,7 +83,6 @@ pub struct Flags {
     // --single's printing into the scrollback: tools open but capped at INLINE_TOOL_ROWS, a
     // subagent's report and a notice whole.
     pub inline: bool,
-    pub voice: bool,
 }
 
 // The user's prompt, behind a bar.
@@ -95,12 +112,16 @@ pub fn news(text: &str, width: u16, tex: &mut Tex, flags: Flags) -> Rows {
     writer.levels.push(Level::fixed("◆ ", Style::new().fg(theme::DIM)));
     let text = clean(text);
     let lines: Vec<&str> = text.lines().filter(|line| !line.trim().is_empty()).collect();
-    let shown = if flags.inline { usize::MAX } else if open { TOOL_OPEN_ROWS } else { 1 };
+    let shown = if flags.inline { usize::MAX } else if open { NEWS_OPEN_ROWS } else { 1 };
     for (index, line) in lines.iter().take(shown).enumerate() {
-        let more = if index == 0 && !open && lines.len() > 1 { format!(" · {} more lines (ctrl+o)", lines.len() - 1) } else { String::new() };
+        let more = if index == 0 && !open && !flags.inline && lines.len() > 1 { format!(" · {} more lines (ctrl+o)", lines.len() - 1) } else { String::new() };
         let room = (width as usize).saturating_sub(2 + more.width());
-        writer.text(&if open { line.to_string() } else { fit(line, room) }, Style::new().fg(theme::DIM));
+        writer.text(&if open || flags.inline { line.to_string() } else { fit(line, room) }, Style::new().fg(theme::DIM));
         writer.text(&more, Style::new().fg(theme::DIM));
+        writer.flush_line(true);
+    }
+    if open && !flags.inline && lines.len() > shown {
+        writer.text(&format!("… {} more lines not shown", lines.len() - shown), Style::new().fg(theme::DIM));
         writer.flush_line(true);
     }
     writer.blank();
@@ -131,8 +152,6 @@ pub fn report(text: &str, width: u16, tex: &mut Tex) -> Rows {
 // wasn't normally. `frame` turns running tools' spinners.
 pub fn assistant(blocks: &[Block], ended: Option<(&StopReason, Option<&str>)>, tools: &HashMap<String, ToolView>, flags: Flags, frame: usize, width: u16, tex: &mut Tex) -> Rows {
     let mut writer = Writer::new(tex, width);
-    let text: String = blocks.iter().filter_map(|block| if let Block::Text(text) = block { Some(text.as_str()) } else { None }).collect();
-    let silent = flags.voice && if ended.is_none() { crate::voice::SILENT.starts_with(text.trim()) } else { text.trim() == crate::voice::SILENT };
     let view = |id: &String| tools.get(id).cloned().unwrap_or(ToolView { running: ended.is_none(), ..Default::default() });
     let mut blocks = blocks.iter().peekable();
     while let Some(block) = blocks.next() {
@@ -154,22 +173,21 @@ pub fn assistant(blocks: &[Block], ended: Option<(&StopReason, Option<&str>)>, t
                 writer.blank();
             }
             Block::Thinking(_) => {}
-            Block::Text(text) if !silent => writer.markdown(text),
-            Block::Text(_) => {},
+            Block::Text(text) => writer.markdown(text),
             // Calls in a row: while tools are folded, the ones that have ended are one line counting
             // them, so a wall of commands doesn't fill the screen; a call still running keeps its
             // own line under it. ctrl+o opens them all.
             Block::Call { .. } => {
                 let mut calls = vec![block];
                 calls.extend(std::iter::from_fn(|| blocks.next_if(|next| matches!(next, Block::Call { .. }))));
-                let calls: Vec<(&String, &Map<String, Value>, ToolView)> = calls.into_iter().filter_map(|call| if let Block::Call { id, name, arguments } = call { Some((name, arguments, view(id))) } else { None }).collect();
-                let ended = calls.iter().filter(|(_, _, view)| !view.running).count();
+                let calls: Vec<(&String, &Map<String, Value>, ToolView, bool)> = calls.into_iter().filter_map(|call| if let Block::Call { id, name, arguments, external } = call { Some((name, arguments, view(id), *external)) } else { None }).collect();
+                let ended = calls.iter().filter(|(_, _, view, _)| !view.running).count();
                 let folded = !flags.tools_open && ended > 1;
                 if folded {
-                    writer.run(calls.iter().filter(|(_, _, view)| !view.running).map(|(name, _, view)| (name.as_str(), view.is_error)));
+                    writer.run(calls.iter().filter(|(_, _, view, _)| !view.running).map(|(name, _, view, _)| (name.as_str(), view.is_error)));
                 }
-                for (name, arguments, view) in calls.iter().filter(|(_, _, view)| !folded || view.running) {
-                    writer.tool(name, arguments, view, flags, frame);
+                for (name, arguments, view, external) in calls.iter().filter(|(_, _, view, _)| !folded || view.running) {
+                    writer.tool(name, arguments, view, flags, frame, *external);
                 }
             }
         }
@@ -233,6 +251,16 @@ pub(super) fn document(text: &str, width: u16, tex: &mut Tex, images: &HashMap<S
     (blocks, created)
 }
 
+// Marks for copying, in style bits piccosta never draws (a sub-modifier only takes a modifier away,
+// and nothing adds these two): a span that's decoration, a gutter or a wrapped row's indentation,
+// which a copy leaves out; and a row a long line wrapped out of, which a copy joins to the next
+// rather than ending the line there.
+pub const DECORATION: Modifier = Modifier::SLOW_BLINK;
+pub const WRAPPED: Modifier = Modifier::RAPID_BLINK;
+// The same way, a row saying a call's output has more on its host: the window asks for the next
+// screen of it when that row is in view (tui/mod.rs ask_outputs).
+pub const MORE: Modifier = Modifier::HIDDEN;
+
 // One level of indentation: what starts its first row and every row after.
 struct Level {
     first: String,
@@ -260,6 +288,8 @@ struct Writer<'t> {
     // Open lists: the next number of an ordered one.
     lists: Vec<Option<u64>>,
     code: bool,
+    // Whether the row being ended is ended by wrapping, not by the text.
+    wrapping: bool,
     // A table being read: its rows of cells.
     table: Option<Vec<Vec<String>>>,
     images: Option<&'t HashMap<String, Formula>>,
@@ -268,7 +298,7 @@ struct Writer<'t> {
 
 impl<'t> Writer<'t> {
     fn new(tex: &'t mut Tex, width: u16) -> Writer<'t> {
-        Writer { tex, width: usize::from(width).max(8), rows: Vec::new(), line: Vec::new(), used: 0, content: false, levels: Vec::new(), styles: vec![Style::new()], lists: Vec::new(), code: false, table: None, images: None, image_alt: false }
+        Writer { tex, width: usize::from(width).max(8), rows: Vec::new(), line: Vec::new(), used: 0, content: false, levels: Vec::new(), styles: vec![Style::new()], lists: Vec::new(), code: false, wrapping: false, table: None, images: None, image_alt: false }
     }
 
     fn style(&self) -> Style {
@@ -291,7 +321,9 @@ impl<'t> Writer<'t> {
         for level in &mut self.levels {
             let text = if level.fresh { &level.first } else { &level.rest };
             self.used += text.width();
-            self.line.push(Span::styled(text.clone(), level.style));
+            // Only a list item's bullet or number, on its first row, is part of the text.
+            let style = if level.fresh && level.first != level.rest { level.style } else { level.style.remove_modifier(DECORATION) };
+            self.line.push(Span::styled(text.clone(), style));
             level.fresh = false;
         }
     }
@@ -299,8 +331,10 @@ impl<'t> Writer<'t> {
     // End the row; an empty one is kept only when `keep_empty`.
     fn flush_line(&mut self, keep_empty: bool) {
         if self.content || (keep_empty && !self.line.is_empty()) {
-            self.rows.push(Line::from(std::mem::take(&mut self.line)));
+            let row = Line::from(std::mem::take(&mut self.line));
+            self.rows.push(if self.wrapping { row.style(Style::new().remove_modifier(WRAPPED)) } else { row });
         }
+        self.wrapping = false;
         self.line.clear();
         self.used = 0;
         self.content = false;
@@ -323,6 +357,7 @@ impl<'t> Writer<'t> {
     fn piece(&mut self, text: String, width: usize, style: Style) {
         self.begin_row();
         if self.content && self.used + width > self.width {
+            self.wrapping = true;
             self.flush_line(false);
             self.begin_row();
         }
@@ -339,6 +374,7 @@ impl<'t> Writer<'t> {
             if self.used + part_width + character_width > self.width && !part.is_empty() {
                 self.line.push(Span::styled(std::mem::take(&mut part), style));
                 self.content = true;
+                self.wrapping = true;
                 self.flush_line(false);
                 self.begin_row();
                 part_width = 0;
@@ -625,39 +661,43 @@ impl<'t> Writer<'t> {
     }
 
     // A tool call: one line naming it, with how many lines of output it has hidden; with tools open
-    // (ctrl+o), its output (a diff for an edit) under it, up to TOOL_OPEN_ROWS.
-    fn tool(&mut self, name: &str, arguments: &Map<String, Value>, view: &ToolView, flags: Flags, frame: usize) {
+    // (ctrl+o), its output (a diff for an edit) under it, as much as the window has, and a marked
+    // row counting the rest while its host holds more. A call an ACP agent ran itself (`external`:
+    // agy runs its own tools) is only that one line, open or not: its output is the agent's, already
+    // in what it answers.
+    fn tool(&mut self, name: &str, arguments: &Map<String, Value>, view: &ToolView, flags: Flags, frame: usize, external: bool) {
         let (mark, color) = match (view.running, view.is_error) {
             (true, _) => (SPINNER[frame % SPINNER.len()], theme::ACCENT),
             (false, true) => ("✗", theme::ERROR),
             (false, false) => ("⏺", theme::OK),
         };
         self.word(&format!("{mark} "), Style::new().fg(color));
-        self.word(name, Style::new().add_modifier(Modifier::BOLD));
-        let text = view.diff.as_deref().unwrap_or(&view.text);
-        let text = clean(text);
-        let lines: Vec<&str> = text.lines().collect();
-        let hidden = if flags.tools_open || lines.is_empty() { String::new() } else { format!(" · {} line{}", lines.len(), if lines.len() == 1 { "" } else { "s" }) };
+        let room = self.width.saturating_sub(self.used + 2);
+        self.word(&fit(name, room), Style::new().add_modifier(Modifier::BOLD));
+        let lines: Vec<&str> = view.text.lines().collect();
+        let total = view.lines.max(lines.len());
+        let hidden = if flags.tools_open || total == 0 || external { String::new() } else { format!(" · {total} line{}", if total == 1 { "" } else { "s" }) };
+        // The summary goes where the name leaves room on its line; a name that fills it (an older
+        // ACP call, named by its whole command) says enough, and nothing wraps under it.
         let summary = summary(arguments);
-        if !summary.is_empty() {
-            let room = self.width.saturating_sub(self.used + 2 + hidden.width());
+        let room = self.width.saturating_sub(self.used + 2 + hidden.width());
+        if !summary.is_empty() && room > 1 {
             self.word(&format!("  {}", fit(&summary, room)), Style::new().fg(theme::DIM));
         }
         self.word(&hidden, Style::new().fg(theme::DIM));
         self.flush_line(false);
-        if !flags.tools_open {
+        if !flags.tools_open || external {
             return;
         }
         let shown = match (flags.inline, name) {
-            (true, crate::tools::subagent::NAME) => usize::MAX,
+            (true, crate::tools::subagent::NAME) | (false, _) => usize::MAX,
             (true, _) => INLINE_TOOL_ROWS,
-            _ => TOOL_OPEN_ROWS,
         };
         self.levels.push(Level { first: "  ⎿ ".into(), rest: "    ".into(), style: Style::new().fg(theme::DIM), fresh: true });
         for line in lines.iter().take(shown) {
             let style = match line.chars().next() {
-                Some('+') if view.diff.is_some() => Style::new().fg(theme::ADDED),
-                Some('-') if view.diff.is_some() => Style::new().fg(theme::REMOVED),
+                Some('+') if view.diff => Style::new().fg(theme::ADDED),
+                Some('-') if view.diff => Style::new().fg(theme::REMOVED),
                 _ if view.is_error => Style::new().fg(theme::ERROR),
                 _ => Style::new().fg(theme::DIM),
             };
@@ -666,13 +706,15 @@ impl<'t> Writer<'t> {
             self.content = true;
             self.flush_line(false);
         }
-        if lines.len() > shown {
+        let drawn = lines.len().min(shown);
+        if total > drawn && (view.more || flags.inline) {
             // Printed, it can't be opened later: the line says where all of it is, the log a long
             // command's output ends by naming, else the session file.
             let log = lines.last().and_then(|line| line.split_once("Full output")).and_then(|(_, rest)| rest.rsplit_once(": ")).map(|(_, path)| path.trim_end_matches(']'));
-            let more = if flags.inline { format!("all of it in {}", log.unwrap_or("the session file")) } else { "ctrl+o".into() };
-            self.word(&format!("… {} more lines ({more})", lines.len() - shown), Style::new().fg(theme::DIM));
+            let more = if flags.inline { format!(" (all of it in {})", log.unwrap_or("the session file")) } else { String::new() };
+            self.word(&format!("… {} more lines{more}", total - drawn), Style::new().fg(theme::DIM));
             self.flush_line(false);
+            if !flags.inline && let Some(row) = self.rows.last_mut() { row.style = row.style.remove_modifier(MORE); }
         }
         self.levels.pop();
         self.blank();
@@ -680,9 +722,11 @@ impl<'t> Writer<'t> {
 }
 
 // A tool call in a few words: its command, path or query, else its arguments as JSON.
-fn summary(arguments: &Map<String, Value>) -> String {
+pub fn summary(arguments: &Map<String, Value>) -> String {
     let subagent = arguments.get("agent").and_then(Value::as_str).zip(arguments.get("task").and_then(Value::as_str)).map(|(agent, task)| format!("{agent}: {task}"));
-    let found = subagent.or_else(|| SUMMARY_KEYS.iter().find_map(|key| arguments.get(*key).and_then(Value::as_str)).map(str::to_string));
+    // Arguments named otherwise (an ACP agent's, as agy's CommandLine) show their first text, not JSON.
+    let found = subagent.or_else(|| SUMMARY_KEYS.iter().find_map(|key| arguments.get(*key).and_then(Value::as_str)).map(str::to_string))
+        .or_else(|| arguments.values().find_map(Value::as_str).map(str::to_string));
     let text = found.unwrap_or_else(|| if arguments.is_empty() { String::new() } else { Value::Object(arguments.clone()).to_string() });
     clean(&text).lines().next().unwrap_or("").to_string()
 }

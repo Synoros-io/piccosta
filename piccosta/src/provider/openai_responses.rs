@@ -92,13 +92,41 @@ pub async fn stream(request: &Request<'_>, events: &mpsc::UnboundedSender<Stream
     output
 }
 
+fn apply_maintenance_output_cap(
+    body: &mut Value,
+    model: &Model,
+    messages: &[crate::message::Message],
+    max_output_tokens: Option<u64>,
+) -> Result<(), String> {
+    let Some(cap) = max_output_tokens else {
+        return Ok(());
+    };
+    if !compat_bool(model, "supportsMaxOutputTokens", true) {
+        return Ok(());
+    }
+    let supports_mid = compat_bool(model, "supportsMidConvoSystemMessages", false);
+    let resolved = transcript::resolve_transcript(messages, supports_mid);
+    let raw = estimate::max_output_tokens(model.context_window, model.max_tokens, &resolved);
+    if raw < MIN_OUTPUT_TOKENS {
+        return Err(format!(
+            "Remaining output room ({raw} tokens) is below the OpenAI Responses minimum ({MIN_OUTPUT_TOKENS}); declining maintenance request."
+        ));
+    }
+    body["max_output_tokens"] = raw.min(cap).into();
+    Ok(())
+}
+
 async fn run(request: &Request<'_>, state: &mut StreamState<'_>, send: &mut dyn FnMut(StreamEvent)) -> Result<(), String> {
     let model = request.model;
     // The id that keys the cache and backend affinity; none for an uncached request
     // (openai-responses.ts:188-189).
     let cache_session = request.session_id;
     let cache_key: Option<String> = cache_session.map(|id| id.chars().take(MAX_PROMPT_CACHE_KEY_CHARS).collect());
-    let body = build_body(model, request.messages, cache_key.as_deref(), request.thinking_level);
+    let mut body = build_body(model, request.messages, cache_key.as_deref(), request.thinking_level);
+    if let Err(err) = apply_maintenance_output_cap(&mut body, model, request.messages, request.max_output_tokens) {
+        state.output.request_not_sent = true;
+        return Err(err);
+    }
 
     // Session affinity, by the format the provider asks for (openai-responses.ts:293-303).
     // opencode's models ask for "openai-nosession" (pi's catalog).
@@ -120,4 +148,44 @@ async fn run(request: &Request<'_>, state: &mut StreamState<'_>, send: &mut dyn 
     })
     .await?;
     state.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::message::{InputOrigin, Message, UserMessage};
+    use crate::model::{Model, ModelCost};
+
+    #[test]
+    fn maintenance_cap_bounds_4m_model_output_tokens() {
+        let model = Model {
+            id: "subq-savant-1.4-free".into(),
+            name: "Subquadratic 1.4".into(),
+            api: API.into(),
+            provider: "opencode-go".into(),
+            base_url: "https://opencode.ai/zen/go/v1".into(),
+            interactive_only: false,
+            reasoning: true,
+            input: vec!["text".into()],
+            cost: ModelCost::default(),
+            context_window: 4_194_304,
+            max_tokens: 4_194_304,
+            max_input_tokens: None,
+            input_limits: None,
+            headers: None,
+            compat: None,
+            thinking_level_map: None,
+            service_tier: None,
+        };
+        let messages = vec![Message::User(UserMessage::new("hi", vec![], InputOrigin::keyboard()))];
+        let mut body = build_body(&model, &messages, Some("s1"), "high");
+        assert!(body["max_output_tokens"].as_u64().unwrap() > 1_000_000);
+        apply_maintenance_output_cap(&mut body, &model, &messages, Some(crate::compaction::MAINTENANCE_MAX_OUTPUT_TOKENS)).unwrap();
+        assert_eq!(body["max_output_tokens"].as_u64(), Some(crate::compaction::MAINTENANCE_MAX_OUTPUT_TOKENS));
+
+        // When remaining room is < MIN_OUTPUT_TOKENS (16), maintenance request must be declined rather than raised to 16.
+        let tiny_model = Model { context_window: 10, max_tokens: 10, ..model };
+        let mut tiny_body = build_body(&tiny_model, &messages, Some("s2"), "high");
+        assert!(apply_maintenance_output_cap(&mut tiny_body, &tiny_model, &messages, Some(crate::compaction::MAINTENANCE_MAX_OUTPUT_TOKENS)).is_err());
+    }
 }

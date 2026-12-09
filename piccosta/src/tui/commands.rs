@@ -4,17 +4,18 @@
 // here. A command's output goes into the pane as a report: shown there, never sent to the model,
 // gone when the session is reopened.
 
-use super::{App, Command, State, Update};
-use crate::message::{AgentMessage, Content, CustomMessage, TextOrBlocks};
-use crate::session::{Session, SessionEntry};
+use super::{App, Command, Update};
+use crate::message::{AgentMessage, CustomMessage, TextOrBlocks};
 use serde_json::Value;
-use std::io::Write;
 use std::path::Path;
 
 // The custom type a report carries, which the pane draws in full.
 pub const REPORT: &str = "piccosta-command";
+// Transient event notices (compaction end, cache miss, dropped queue, voice notice) shown in
+// the pane when the event fires, but NOT copied forward to the bottom on `Mode::Replace`
+// (which would otherwise re-display all past compactions at the bottom on every refresh).
+pub const EVENT_REPORT: &str = "piccosta-event-report";
 // The most lines of /diff a pane shows; the rest are counted.
-const DIFF_MAX_LINES: usize = 2000;
 // A rewind or resume list's entries are cut to this many characters.
 const ITEM_CHARS: usize = 100;
 
@@ -46,13 +47,11 @@ where even numbers slow.
 // /help's list, in the order people reach for them.
 const COMMANDS: &[(&str, &str)] = &[
     ("/new [dir]", "start a new session in a directory you name, pick or type"),
-    ("/restart", "start piccosta again on its binary as it is now (after a build), everything as it was and background jobs carrying on; queues new work and waits for running turns"),
-    ("/clear [name]", "start a new session here; a name names the one left"),
+    ("/restart", "start this window again on piccosta's binary as it is now (after a build), its panes as they were; the sessions run on in the session host"),
+    ("/clear [name]", "stop this session and start fresh; a name names the one left"),
     ("/scale", "which model does which kind of work, and how much of each plan is used (--use <kind> picks from it)"),
-    ("/manager", "this project's manager: shown, or made (the first session in a directory is one)"),
-    ("/advisor", "the advisor of this pane's manager (or this project's): shown, or made; it advises the manager, and you can talk to both"),
     ("/assistant", "the assistant: shown, or started when it isn't running (it runs in the background)"),
-    ("/resume [text|all]", "open a session beside your current task; all: every project's"),
+    ("/resume [text|all]", "open one of this pane's project's sessions beside your task; all: every project's"),
     ("/fork, /branch [name]", "copy this session and carry on in the copy"),
     ("/rewind", "go back to before one of your prompts, in a copy, with that prompt in the editor"),
     ("/rename, /name <name>", "name this session"),
@@ -79,9 +78,43 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/review [what]", "hand a review of the changes to the review job"),
     ("/agents", "the subagent jobs and their models"),
     ("/ps", "background jobs"),
-    ("/stop", "kill the background jobs"),
-    ("/scratch [edit]", "open the shared Markdown scratchpad read-only without moving focus; edit opens $EDITOR"),
-    ("/call [assistant]", "call this session (or the assistant)"),
+    ("/stop", "stop this session and its jobs, keeping its history"),
+    (
+        "/term [node [name]]",
+        "a shell on the focused pane's node (or name a node; here forces local)",
+    ),
+    (
+        "/files [path | node[:path]] [--path-hex]",
+        "browse the focused pane's folder or name a path; here: forces local",
+    ),
+    (
+        "/open [path | URL | port | --cancel | --close ID]",
+        "open on the focused pane's node; here: forces local; alone lists live pipes",
+    ),
+    (
+        "/node-files NODE[:PATH] [--path-hex]",
+        "browse byte-exact names on a node; Enter opens a file",
+    ),
+    (
+        "/node-open NODE:PATH [--path-hex]",
+        "fetch a node file to the scratch pane or the local opener",
+    ),
+    (
+        "/node-cancel",
+        "cancel the active node fetch; reopening it resumes",
+    ),
+    (
+        "/node-browser [NODE PORT | close ID]",
+        "open a node's loopback HTTP service, or list and close browser pipes",
+    ),
+    (
+        "/scratch [edit]",
+        "open this session’s shared Markdown scratchpad; edit opens a local copy in $EDITOR",
+    ),
+    (
+        "/call [--hands-free] [--no-filler] [--fast] [assistant]",
+        "call this session (or the assistant)",
+    ),
     ("/hangup", "end the call"),
     ("/split", "open a new session in another pane"),
     ("/layout", "cycle panes: columns, rows, grid (four panes start in a grid)"),
@@ -106,6 +139,13 @@ impl App {
         }
         match name {
             "scratch" => self.scratch(argument),
+            "term" => self.term(argument),
+            "files" => self.files(argument),
+            "open" => self.open_target(argument),
+            "node-files" => self.node_path(argument, false),
+            "node-open" => self.node_path(argument, true),
+            "node-cancel" => self.node_cancel(),
+            "node-browser" => self.node_browser(argument),
             "close" => self.close_pane(),
             "keys" => {
                 if argument == "reload" { self.keys = super::keys::Keys::load(&crate::config::Settings::load(&self.host.agent_dir, Some(&self.host.cwd))); }
@@ -119,62 +159,35 @@ impl App {
                 if !self.keys.problems.is_empty() { self.notice = Some(self.keys.problems.join(" · ")); }
             }
             "help" if matches!(self.panes[self.focus].target, super::Target::Scratchpad(_)) => {
-                let help = format!("{}\n/scratch edit opens $EDITOR · /layout · /close · /keys", self.key_hint());
+                let edit = if matches!(self.panes[self.focus].target, super::Target::Scratchpad(board) if !self.scratchpads[board].writable())
+                {
+                    "Downloaded documents are read-only"
+                } else {
+                    "/scratch edit opens $EDITOR"
+                };
+                let help = format!("{}\n{edit} · /layout · /close · /keys", self.key_hint());
                 self.pick("scratchpad help", help.lines().map(str::to_string).collect(), "", |_, _| {});
             }
-            _ if matches!(self.panes[self.focus].target, super::Target::Scratchpad(_)) && !matches!(name, "layout" | "quit" | "exit" | "restart" | "resume" | "pwd" | "cwd" | "split" | "new") && name.chars().all(|character| character.is_ascii_alphanumeric() || character == '-') => self.notice = Some(format!("/{name} is a session command; focus a session first.")),
+            // A scratchpad's or a files pane's command line has no session to act on.
+            _ if !matches!(self.panes[self.focus].target, super::Target::Session(_)) && !matches!(name, "layout" | "quit" | "exit" | "restart" | "resume" | "pwd" | "cwd" | "split" | "new") && name.chars().all(|character| character.is_ascii_alphanumeric() || character == '-') => self.notice = Some(format!("/{name} is a session command; focus a session first.")),
             // --single has one session: the commands that open others only say so.
-            "new" | "manager" | "advisor" | "assistant" if self.one_session() => {}
-            // /clear starts this tab over, as Claude Code's does: a new session in the same directory
-            // (a manager's or advisor's in that role) takes its place, and the one left leaves the sidebar (it's still on disk, in /resume).
-            // /clear <name> names the one left first. A running turn stops first (esc).
-            "clear" => {
-                let left = self.session_index();
-                if self.slots[left].busy() {
-                    self.notice = Some(format!("A turn is running; {} stops it, then /clear.", self.keys.label("stop")));
-                } else if let Some(slot) = {
-                    if !argument.is_empty() {
-                        self.focused().title = argument.to_string();
-                        self.tell(Command::Name(argument.to_string()));
-                    }
-                    // A manager or advisor cleared is that role still, in a fresh session: its home
-                    // points at the new one, and its ledger, lanes and schedules stay with it.
-                    match self.slots[left].path.as_deref().and_then(|path| crate::session::Session::read(path).ok()).and_then(|session| crate::manager::role(&session)) {
-                        Some(role) => {
-                            let left_slot = &self.slots[left];
-                            let (cwd, model, thinking) = (left_slot.cwd.clone(), Some(left_slot.model.clone()).filter(|model| !model.is_empty()), Some(left_slot.thinking.clone()).filter(|level| !level.is_empty()));
-                            self.slots.push(super::Slot { cwd, make: Some(role), ..super::Slot::new(None, super::NEW_TITLE.into()) });
-                            let slot = self.slots.len() - 1;
-                            match self.load(slot, model, thinking, None) {
-                                Ok(()) => Some(slot),
-                                Err(error) => {
-                                    self.slots.pop();
-                                    self.notice = Some(error);
-                                    None
-                                }
-                            }
-                        }
-                        None => self.new_session().filter(|&slot| slot != left),
-                    }
-                } {
-                    self.show(slot);
-                    self.request_close(left);
-                }
-            }
+            "new" | "assistant" if self.one_session() => {}
+            // A bare /new (and ctrl+n) starts in the focused session's project, on the machine its
+            // heading names (F8 changes it), with nothing to pick (Jack: "a way to choose/ change
+            // which node").
+            "new" if argument.is_empty() && self.new_in_project() => {}
+            "new" if !argument.is_empty() && self.remote_new(argument, false) => {}
+            // /clear stops this session and starts a new one on its host, preserving the old
+            // history in /resume. An optional name goes on the one left behind.
+            "clear" => self.session_command(name, argument),
             // /new <dir> starts the session in that directory; /new alone offers this one and the
             // projects used lately (enter on the first is the same as ^n).
             // /new <dir> [flags]: the flags are the command line's, those that shape one session.
             "new" if !argument.is_empty() => {
-                let mut args = crate::cli::parse(&words(argument));
-                let note;
-                match self.host.launch(&args) {
-                    Ok(launch) => (args.model, args.thinking, note) = launch,
-                    Err(error) => {
-                        self.notice = Some(error);
-                        return true;
-                    }
-                }
-                args.provider = None;
+                let forced_here = argument.starts_with("here:");
+                let argument = argument.strip_prefix("here:").unwrap_or(argument);
+                // --use's model is picked by the host that makes the session (create).
+                let args = crate::cli::parse(&words(argument));
                 let shaped_elsewhere = [
                     (args.print || args.mode.is_some(), "-p and --mode"),
                     (args.session.is_some() || args.resume.is_some() || args.continue_recent || args.fork.is_some(), "--session, -r, -c and --fork (use /resume and /fork)"),
@@ -185,192 +198,64 @@ impl App {
                     self.notice = Some(problem);
                     return true;
                 }
-                let dir = match args.messages.first() {
-                    Some(dir) => self.directory(dir),
-                    None => Ok(self.focus_cwd().to_path_buf()),
-                };
-                match dir {
-                    Ok(dir) => {
-                        // A directory alone is a plain new session there (an empty one is reused).
-                        let flags = (words(argument).len() > args.messages.len()).then_some(args);
-                        if let Some(slot) = self.new_session_in(Some(dir), flags, true) {
-                            self.show(slot);
-                            if let Some(note) = note {
-                                self.report(crate::scale::fell_back(&note, &self.current().model));
-                            }
-                        }
-                    }
-                    Err(error) => self.notice = Some(error),
-                }
+                let typed = args.messages.first().cloned().unwrap_or_default();
+                let flags = words(argument);
+                let args = (flags.len() > args.messages.len()).then(|| Box::new((args, flags)));
+                let base = if forced_here { self.host.cwd.clone() } else { self.host_base(None) };
+                self.new_directory(super::remote::NewDirectory { node: None, typed, args, beside: false }, base);
             }
-            "new" => self.request_listing(super::listing::Kind::Projects, ""),
+            "new" => self.host_list(super::remote::Picked::Projects, ""),
             "resume" => self.sessions(argument),
             // The scale is one file: /scale edit opens it (written out whole the first time), and
             // /scale <use> <model[:level]> ... sets one use's models there.
-            "scale" if argument == "edit" => match crate::scale::write_out(&self.host.agent_dir) {
-                Ok(path) => self.edit = Some(super::Edit::Scale(path)),
-                Err(error) => self.notice = Some(error),
-            },
-            "scale" if !argument.is_empty() => {
-                let words = words(argument);
-                let (name, models) = words.split_first().map_or(("", &[][..]), |(name, models)| (name.as_str(), models));
-                self.notice = Some(if models.is_empty() {
-                    format!("/scale {name} <model[:level]> …: the models for that kind of work, first choice first")
-                } else {
-                    match crate::scale::set_use(&self.host.agent_dir, name, models) {
-                        Ok(()) => format!("{name} now runs on {}", models.join(", then ")),
-                        Err(error) => error,
-                    }
-                });
+            "scale" if argument == "edit" => {
+                let node = self.pane_place().0.map(str::to_string);
+                let place = node.clone();
+                self.host_ask(node, serde_json::json!({"do": "host", "what": "scale-file"}), crate::attach::client::SHORT_REPLY, move |answer| super::remote::Reply::ScaleFile(place, answer));
             }
-            "scale" => {
-                let problem = crate::scale::changes(&self.host.agent_dir).err().map_or(String::new(), |error| format!("\n\nYour file isn't valid, so it's left out: {error}"));
-                let path = crate::scale::path(&self.host.agent_dir);
-                self.report(format!("The model scale: each kind of work, its models, and the subagent job of its name. It's one file, {} (/scale edit opens it; /scale <kind> <model[:level]> … sets a kind's models).\n\n{}{problem}", path.display(), crate::scale::describe(&self.host.agent_dir)));
-            }
-            // This directory's project manager, or the advisor of this pane's manager (the
-            // assistant's, from its pane): shown when there is one, else made, as a new session.
-            "manager" | "advisor" => {
-                use crate::manager::Role;
-                let (role, title) = if name == "advisor" { (Role::Advisor, crate::manager::ADVISOR_NAME) } else { (Role::Project, crate::manager::PROJECT_NAME) };
-                // From the assistant's pane, the project piccosta was started in.
-                let cwd = self.current().cwd.clone();
-                let cwd = if cwd.as_os_str().is_empty() || (role == Role::Project && cwd == crate::manager::home(&self.host.agent_dir)) { self.host.cwd.clone() } else { cwd };
-                let existing = if role == Role::Advisor { crate::manager::advisor(&self.host.agent_dir, &cwd) } else { crate::manager::project_manager(&self.host.agent_dir, &cwd) };
-                if role == Role::Advisor && crate::manager::advised(&self.host.agent_dir, &cwd).is_none() {
-                    self.notice = Some("There's no manager here to advise: /manager makes one.".into());
-                    return true;
-                }
-                let slot = match existing.and_then(|file| file.canonicalize().ok()) {
-                    Some(file) => self.slots.iter().position(|slot| slot.path.as_ref() == Some(&file)).unwrap_or_else(|| {
-                        self.slots.push(super::Slot { cwd: cwd.clone(), manager: true, advisor: role == Role::Advisor, ..super::Slot::new(Some(file), title.into()) });
-                        self.slots.len() - 1
-                    }),
-                    None => {
-                        // A new manager or advisor starts on the model and level the user has
-                        // selected, like any new session (new_session_in); /model and /effort change it.
-                        let current = match self.panes[self.focus].target { super::Target::Session(slot) => Some(&self.slots[slot]), super::Target::Scratchpad(_) => None };
-                        let model = current.map(|current| current.model.clone()).filter(|model| !model.is_empty()).or(self.model.clone());
-                        let thinking = current.map(|current| current.thinking.clone()).filter(|level| !level.is_empty());
-                        self.slots.push(super::Slot { cwd, make: Some(role), ..super::Slot::new(None, super::NEW_TITLE.into()) });
-                        let slot = self.slots.len() - 1;
-                        if let Err(error) = self.load(slot, model, thinking, None) {
-                            self.slots.pop();
-                            self.notice = Some(error);
-                            return true;
-                        }
-                        slot
-                    }
-                };
-                self.open_beside(slot);
-            }
-            // The assistant runs as a background service. It's started off the UI's thread
-            // (systemctl can be slow), and shown once its session is there (Update::Assistant).
+            // The focused session's host's scale and subagent jobs (this machine's from a pane that
+            // isn't a session's).
+            "scale" if !argument.is_empty() => self.ask_host(serde_json::json!({"do": "host", "what": "scale", "set": words(argument)})),
+            "scale" => self.ask_host(serde_json::json!({"do": "host", "what": "scale"})),
+            "agents" => self.ask_host(serde_json::json!({"do": "host", "what": "agents"})),
+            // Managers and advisors are gone: every session can start and message others itself.
+            "manager" | "advisor" => self.notice = Some(format!("/{name} is gone: every session starts and messages sessions and keeps the project's ledger itself.")),
+            // The assistant of the focused pane's host, made first when there's none there; it's
+            // shown once the host says where it is.
             "assistant" => {
-                let (settings, agent_dir, sender) = (self.host.settings.clone(), self.host.agent_dir.clone(), self.sender.clone());
-                tokio::task::spawn_blocking(move || {
-                    let started = crate::manager::ensure_running(&settings, true);
-                    let deadline = std::time::Instant::now() + super::ASSISTANT_START_WAIT;
-                    while started.is_some() && crate::manager::session_file(&agent_dir).is_none() && std::time::Instant::now() < deadline {
-                        std::thread::sleep(std::time::Duration::from_millis(250));
-                    }
-                    let _ = sender.send((0, Update::Assistant(started)));
-                });
+                let node = self.pane_place().0.map(str::to_string);
+                let place = node.clone();
+                self.host_ask(node, serde_json::json!({"do": "assistant"}), crate::attach::client::SHORT_REPLY, move |found| super::remote::Reply::Pointed(place, found));
+                self.notice = Some("Asking the session host for the assistant…".into());
             }
-            "fork" | "branch" => self.fork(None, argument.to_string(), String::new()),
-            "rewind" => self.rewind(),
+            "fork" | "branch" => self.fork(None, argument.to_string(), String::new(), None),
+            "rewind" => self.inspect("prompts", serde_json::json!({})),
             // The lists come in the background; their report lands when they have.
             "models" if argument == "add" => self.add_model(),
-            "models" if argument.starts_with("remove ") => {
-                let name = argument.trim_start_matches("remove ").trim().to_string();
-                let (agent_dir, sender) = (self.host.agent_dir.clone(), self.sender.clone());
-                tokio::spawn(async move {
-                    let result = crate::model_add::remove(&agent_dir, &name).await.unwrap_or_else(|error| error);
-                    let _ = sender.send((0, Update::Report(result)));
-                });
-            }
+            // The focused pane's host's models: removed, or its accounts' lists fetched again.
+            "models" if argument.starts_with("remove ") => self.ask_host(serde_json::json!({"do": "host", "what": "models-remove", "name": argument.trim_start_matches("remove ").trim()})),
             "models" if argument.is_empty() || argument == "refresh" => {
-                let (agent_dir, sender) = (self.host.agent_dir.clone(), self.sender.clone());
-                tokio::spawn(async move {
-                    let lines = crate::model::refresh_models(agent_dir, true).await;
-                    let _ = sender.send((0, Update::Report(format!("The model lists, as each account serves them now:\n\n{}", lines.into_iter().map(|line| line.unwrap_or_else(|problem| problem)).collect::<Vec<_>>().join("\n")))));
-                });
+                self.ask_host(serde_json::json!({"do": "host", "what": "models-refresh"}));
                 self.notice = Some("Fetching each account's model list…".into());
             }
             "models" => self.notice = Some("/models add, /models remove <name>, or /models refresh".into()),
             // Both pickers start on what the session runs now, so a stray enter changes nothing (a
-            // level picked is saved for the model).
-            "model" => {
-                let registry = match self.host.registry() {
-                    Ok(registry) => registry,
-                    Err(error) => {
-                        self.notice = Some(error);
-                        return true;
-                    }
-                };
-                let items = registry.models().iter().map(|model| format!("{}/{}", model.provider, model.id)).collect();
-                // The pick is also the model new sessions start on, as Claude Code's /model saves it.
-                self.pick("model", items, argument, |app, model| {
-                    if let Some((provider, id)) = model.split_once('/')
-                        && let Err(error) = crate::config::remember_model(&app.host.agent_dir, provider, id)
-                    {
-                        app.notice = Some(error);
-                    }
-                    app.tell(Command::Model(model));
-                });
-                self.select(&self.current().model.clone());
-            }
+            // model or level picked here is saved as what new sessions start on); the list is the
+            // session's host's.
+            "model" => self.session_command(name, argument),
             // Claude Code's /effort auto: forget this model's saved level and go back to the default.
-            "thinking" | "effort" if argument == "auto" => {
-                let saved = crate::config::remember_thinking_level(&self.host.agent_dir, &self.current().model, None);
-                let level = self.host.settings.default_thinking_level();
-                self.tell(Command::Thinking(level));
-                if let Err(error) = saved { self.notice = Some(error); }
-            }
+            // The model's level forgotten on its host, which sets the session to that host's default.
+            "thinking" | "effort" if argument == "auto" => self.session_setting("thinking", "auto"),
             // A level named is set straight away, the model's nearest when it doesn't take that one;
             // without one, a list of the levels this model takes (all of them when it can't be
             // looked up). A level picked by hand is the model's level from now on, in every session.
-            "thinking" | "effort" if crate::provider::THINKING_LEVELS.contains(&argument) => self.set_thinking(argument.to_string()),
-            "thinking" | "effort" => {
-                let model = self.host.registry().ok().and_then(|registry| registry.resolve(&self.current().model).ok().map(crate::provider::thinking_levels));
-                let items = model.unwrap_or(crate::provider::THINKING_LEVELS.to_vec()).into_iter().map(str::to_string).collect();
-                self.pick("thinking", items, argument, App::set_thinking);
-                self.select(&self.current().thinking.clone());
-            }
+            "thinking" | "effort" => self.session_command(name, argument),
             "pair" | "trio" if argument == "off" => self.set_team(Default::default()),
-            "pair" | "trio" => {
-                let items = match self.host.registry() {
-                    Ok(registry) => registry.models().iter().map(|model| format!("{}/{}", model.provider, model.id)).collect(),
-                    Err(error) => {
-                        self.notice = Some(error);
-                        return true;
-                    }
-                };
-                // pick takes a plain function, so one for each.
-                let (title, apply): (_, fn(&mut App, String)) = match name {
-                    "pair" => ("pair with", |app, model| app.set_team(crate::host::Team { models: vec![model], pair: true })),
-                    _ => ("trio with", |app, model| app.set_team(crate::host::Team { models: vec![model], pair: false })),
-                };
-                self.pick(title, items, argument, apply);
-            }
-            "name" | "rename" if !argument.is_empty() => {
-                self.focused().title = argument.to_string();
-                // The assistant's name is kept apart from its session, which its service runs.
-                let assistant = crate::manager::session_file(&self.host.agent_dir).and_then(|file| file.canonicalize().ok());
-                if assistant.is_some() && self.current().path == assistant {
-                    self.notice = Some(match crate::manager::set_assistant_name(&self.host.agent_dir, argument) {
-                        Ok(()) => format!("The assistant is {argument} now"),
-                        Err(error) => format!("Couldn't keep the name: {error}"),
-                    });
-                } else {
-                    self.tell(Command::Name(argument.to_string()));
-                }
-            }
+            // From the models the session's host has.
+            "pair" | "trio" => self.session_command(name, argument),
+            "name" | "rename" if !argument.is_empty() => self.session_setting("name", argument),
             "name" | "rename" => self.notice = Some(format!("This session is “{}”; /rename <name> changes it.", self.current().title)),
-            "compact" => {
-                if self.current().live.is_some() { self.focused().state = State::Compacting; }
-                self.tell(Command::Compact(Some(argument.to_string()).filter(|text| !text.is_empty())));
-            }
+            "compact" => self.session_command(name, argument),
             "fast" => {
                 let on = if argument.is_empty() { !self.current().fast } else { argument == "on" };
                 self.tell(Command::Fast(on));
@@ -384,23 +269,20 @@ impl App {
             "autocompact" => self.notice = Some(format!("auto-compaction is {} (/autocompact on|off)", if self.current().auto_compaction { "on" } else { "off" })),
             "status" => self.report(self.status()),
             "context" => self.report(self.context()),
-            "usage" | "cost" => self.report(self.usage()),
-            "timer" | "align" => {
-                let slot = self.session_index();
-                let Some(file) = self.slots[slot].path.clone() else {
-                    self.notice = Some("User timers need a saved session (not --no-session).".into());
-                    return true;
-                };
-                let (agent_dir, argument, review) = (self.host.agent_dir.clone(), raw_argument.trim_start().to_string(), name == "align");
-                if self.asks.send(Box::new(move |_| {
-                    let report = crate::tools::checkin::user_timer(&agent_dir, &file, &argument, review).unwrap_or_else(|error| error);
-                    (slot, Update::SessionReport(file, report))
-                })).is_err() { self.notice = Some("The timer disk worker stopped.".into()); }
+            "usage" | "cost" => self.inspect("usage", serde_json::json!({})),
+            // Set, listed or cancelled by the session's host, where its check-ins fire.
+            "timer" | "align" => self.ask_host_of_session("timer", serde_json::json!({"do": "timer", "arg": raw_argument.trim_start(), "review": name == "align"})),
+            "diff" => self.inspect("diff", serde_json::json!({})),
+            "pwd" | "cwd" => {
+                let (node, cwd) = self.pane_place();
+                self.notice = Some(match node {
+                    Some(node) if cwd.as_os_str().is_empty() => format!("{node} · terminal directory is not reported"),
+                    Some(node) => format!("{node}:{}", cwd.display()),
+                    None => cwd.display().to_string(),
+                });
             }
-            "diff" => self.diff(),
-            "pwd" | "cwd" => self.notice = Some(self.focus_cwd().display().to_string()),
-            "copy" => self.copy(argument),
-            "export" => self.export(argument),
+            "copy" => self.inspect("reply", serde_json::json!({"nth": argument.parse::<usize>().unwrap_or(1).max(1)})),
+            "export" => self.inspect("export", serde_json::json!({"file": argument})),
             // The session is titled by the command, not the long prompt it stands for.
             "init" | "review" => {
                 if self.current().title == super::NEW_TITLE {
@@ -408,41 +290,23 @@ impl App {
                 }
                 self.send(crate::prompt::command_prompt(&format!("/{line}")).unwrap_or_default(), crate::message::InputOrigin::keyboard());
             }
-            "agents" => match crate::tools::subagent::SubagentTool::load(&self.host.agent_dir, None) {
-                Some(tool) => self.report(tool.describe().join("\n")),
-                None => self.notice = Some("No subagent jobs are enabled.".into()),
+            // The session's background jobs, asked of what runs it; its answer is the list or the count.
+            "ps" => self.session_input(name, serde_json::json!({"do": "jobs"})),
+            "stop" => self.interrupt(),
+            // Started or ended by the session's host, where its voice programs and the session run.
+            "hangup" => self.ask_host_of_session("call", serde_json::json!({"do": "call"})),
+            "call" => match crate::voice::call_args(argument.split_whitespace()) {
+                Ok((None, options)) => self.ask_host_of_session("call", serde_json::json!({"do": "call", "id": self.current().id, "handsFree": options.hands_free, "noFiller": options.no_filler, "fast": options.fast})),
+                Ok((Some("assistant"), options)) => self.ask_host_of_session("call", serde_json::json!({"do": "call", "assistant": true, "handsFree": options.hands_free, "noFiller": options.no_filler, "fast": options.fast})),
+                _ => self.notice = Some("Usage: /call [--hands-free] [--no-filler] [--fast] [assistant]".into()),
             },
-            "ps" => {
-                let jobs = self.current().shared.as_ref().map(|shared| shared.jobs.describe()).unwrap_or_default();
-                if jobs.is_empty() { self.notice = Some("No background jobs.".into()) } else { self.report(jobs.join("\n")) }
-            }
-            "stop" => {
-                let count = self.current().shared.as_ref().map_or(0, |shared| shared.jobs.running_count());
-                if let Some(shared) = &self.current().shared {
-                    shared.jobs.kill_all(crate::tools::jobs::STOPPED_BY_USER, false);
-                }
-                self.notice = Some(format!("Stopped {count} background job{}.", if count == 1 { "" } else { "s" }));
-            }
-            "call" | "hangup" => {
-                let file = if name == "hangup" { None } else if argument == "assistant" { crate::manager::session_file(&self.host.agent_dir) } else { self.current().path.clone() };
-                if name == "call" && file.is_none() { self.notice = Some("No saved session to call.".into()); return true; }
-                let (slot, agent_dir, success) = (self.session_index(), self.host.agent_dir.clone(), if name == "call" { "On a call." } else { "Hung up." });
-                // An empty session asks its owner to persist its header. Keep that IPC wait off
-                // the UI thread, where the same owner's task may need to run to answer it.
-                if self.asks.send(Box::new(move |_| {
-                    let text = crate::voice::set_call(&agent_dir, file.as_deref()).map_or_else(|error| format!("Voice: {error}"), |()| success.into());
-                    (slot, Update::Report(text))
-                })).is_err() { self.notice = Some("The disk worker stopped before the call changed.".into()); }
-            }
             "split" => self.split(),
             "layout" => self.layout = self.layout.next(),
             "delete" => self.delete_shown(),
             "quit" | "exit" => self.quit = true,
-            // Start again on the binary as it is now (after a build), with everything as it was and
-            // the background jobs carrying on. A turn can't go across, so this waits for the running
-            // ones to end (the main loop restarts then). Esc still stops just the focused turn.
-            "restart" if self.restart_waiting => self.report("A restart is already waiting for the running turns.".into()),
-            "restart" => self.drain(true),
+            // This window starts again on the binary as it is now (after a build), its panes as they
+            // were. Nothing waits: the sessions, their turns and jobs run on in the session host.
+            "restart" => (self.restart, self.quit) = (true, true),
             "descent" => self.report(DESCENT.into()),
             "help" => self.report(format!("{}\n\n{}", COMMANDS.iter().map(|(name, what)| format!("{name:<28} {what}")).collect::<Vec<_>>().join("\n"), self.keys.help())),
             _ if !name.is_empty() && name.chars().all(|character| character.is_ascii_alphanumeric() || character == '-') => {
@@ -453,55 +317,34 @@ impl App {
         true
     }
 
-    // A close is not a view dismissal: the runtime must finish its shutdown first. Keep this
-    // incarnation pending, including any delivery or wake already preparing, until it answers.
+    // A close is not a view dismissal: the session's host closes it (its run stops first), then
+    // this row goes. A deletion then moves this machine's file to the trash; a node's stays there.
+    // The slot stays pending until the host answers.
     fn request_close(&mut self, slot: usize) {
         let view = &mut self.slots[slot];
         if view.closing { return; }
         view.closing = true;
-        view.release_generation = std::sync::Arc::new(());
+        view.hold_outbox();
         self.notice = Some(format!("{} “{}”…", if view.deleting { "Deleting" } else { "Closing" }, view.title));
-        if !view.opening && view.sending == 0 { self.close_requested(slot); }
+        if view.path.is_some() || view.sending == 0 { self.close_requested(slot); }
     }
 
-    // File-backed runtimes answer on their socket even when this UI owns them. The worker waits,
-    // not the UI; memory-only runtimes use the same Close command and completion acknowledgement.
     pub(super) fn close_requested(&mut self, slot: usize) {
-        if self.slots[slot].deleting && !self.slots[slot].draft.text.is_empty() {
-            self.slots[slot].closing = false;
-            self.slots[slot].deleting = false;
-            self.notice = Some("Deletion cancelled: draft kept; send or clear it first.".into());
-            return;
-        }
         let view = &self.slots[slot];
         let ticket = std::sync::Arc::downgrade(&view.incarnation);
-        if let Some(path) = view.path.clone() {
-            let (agent_dir, deleting) = (self.host.agent_dir.clone(), view.deleting);
-            if self.asks.send(Box::new(move |_| {
-                let result = crate::runtime::end(&path, "close", None).transpose()
-                    .and_then(|_| crate::runtime::close_by_user(&agent_dir, &path))
-                    .and_then(|()| if deleting && path.exists() { trash_session(&path) } else { Ok(()) });
-                (slot, Update::Closed(ticket, result))
-            })).is_err() {
-                self.slots[slot].closing = false;
-                self.slots[slot].deleting = false;
-                self.notice = Some("The disk worker stopped before the close was requested; the session stays open.".into());
-            }
-        } else {
-            let (answer, answered) = tokio::sync::oneshot::channel();
-            let sent = view.live.as_ref().is_some_and(|(_, commands)| commands.send(Command::Close(Some(answer))).is_ok());
-            let updates = self.sender.clone();
-            self.asks.pending += 1;
-            tokio::task::spawn_local(async move {
-                let result = if sent && matches!(tokio::time::timeout(crate::runtime::STOP_WAIT, answered).await, Ok(Ok(()))) { Ok(()) }
-                    else { Err("the runtime did not confirm its close".into()) };
-                let _ = updates.send((slot, Update::Asked(false, Box::new(Update::Closed(ticket, result)))));
-            });
-        }
+        let Some(path) = view.path.clone() else {
+            // Never made: nothing to close but the row.
+            return self.update(slot, Update::Closed(ticket, Ok(())));
+        };
+        // Deleted, its host moves its files to the trash there and cancels its timers.
+        let node = view.remote.as_ref().map(|remote| remote.node.clone());
+        let request = serde_json::json!({"do": "close", "file": path, "delete": view.deleting});
+        self.host_ask(node, request, crate::attach::client::SHORT_REPLY, move |closed: Result<Value, String>| super::remote::Reply::Closed(ticket, closed.map(drop)));
     }
 
-    // The sessions, open ones first, numbered as the sidebar lists them, with the one shown here
-    // chosen and how long ago each last changed. The list is read from disk again each time, so a
+    // The focused pane's project's sessions (the directory the terminal started in, for a pane with
+    // none), open ones first, in the sidebar's order, with the one shown here chosen and how long ago
+    // each last changed. The list is read from disk again each time, so a
     // session another terminal started or renamed shows. Enter shows one; ctrl+d then enter deletes
     // one and the list comes back without it. "all" lists every project's sessions instead.
     pub(super) fn sessions(&mut self, filter: &str) {
@@ -511,26 +354,36 @@ impl App {
         if !filter.is_empty() {
             return self.all_sessions(if filter == "all" { "" } else { filter });
         }
-        self.request_listing(super::listing::Kind::Resume(false), "");
+        self.host_list(super::remote::Picked::Resume, "");
     }
 
-    pub(super) fn sessions_ready(&mut self, summaries: Vec<crate::host::SessionSummary>, filter: &str) {
-        let known: std::collections::HashSet<std::path::PathBuf> = self.slots.iter().filter_map(|slot| slot.path.clone()).collect();
-        for summary in summaries {
-            let path = summary.path.canonicalize().unwrap_or(summary.path);
-            if !known.contains(&path) {
-                self.slots.push(super::Slot { cwd: summary.cwd, ..super::Slot::new(Some(path), summary.title) });
-            }
-        }
-        let listed = self.listed();
+    // The directory /resume lists: the focused pane's, else the one the terminal started in.
+    pub(super) fn resume_cwd(&self) -> std::path::PathBuf {
+        Some(self.focus_cwd()).filter(|cwd| !cwd.as_os_str().is_empty()).unwrap_or(&self.host.cwd).to_path_buf()
+    }
+
+    // The sidebar's sessions, in its order, that belong to that directory's project.
+    fn resume_listed(&self) -> Vec<usize> {
+        let cwd = self.resume_cwd();
+        let here = self.pane_place().0.map(|node| self.remote_local(node, &cwd)).unwrap_or(cwd);
+        self.listed().into_iter().filter(|&index| self.project_of(index) == here).collect()
+    }
+
+    pub(super) fn sessions_ready(&mut self, node: Option<&str>, rows: &[crate::listing::Row], filter: &str) {
+        for row in rows { self.row_slot(node, row); }
+        let listed = self.resume_listed();
+        let here = self.resume_cwd();
         let items = listed.iter().enumerate().map(|(place, &index)| {
             let slot = &self.slots[index];
-            let age = slot.path.as_deref().map_or(String::new(), |path| format!(" · {}", ago(path)));
-            let project = if slot.cwd == self.host.cwd || slot.cwd.as_os_str().is_empty() { String::new() } else { format!("{} · ", super::render::home_relative(&slot.cwd)) };
-            format!("{} · {project}{}{}{age}", place + 1, if slot.live.is_some() { "open · " } else { "" }, super::render::fit(&slot.title, ITEM_CHARS))
+            let age = slot.modified.map_or(String::new(), |modified| format!(" · {}", ago(modified)));
+            let project = if slot.cwd == here || slot.cwd.as_os_str().is_empty() { String::new() } else { format!("{} · ", super::render::home_relative(&slot.cwd)) };
+            // A node's session says where it runs, as its sidebar row does.
+            let machine = slot.remote.as_ref().map_or(String::new(), |remote| format!(" · {}", remote.node));
+            let state = if slot.working || slot.state != super::State::Idle { "working · " } else if slot.running { "idle · " } else { "" };
+            format!("{} · {project}{state}{}{machine}{age}", place + 1, super::render::fit(&slot.title, ITEM_CHARS))
         });
         self.pick("sessions · open beside", items.collect(), filter, |app, choice| {
-            if let Some(slot) = number(&choice).and_then(|place| app.listed().get(place).copied()) {
+            if let Some(slot) = number(&choice).and_then(|place| app.resume_listed().get(place).copied()) {
                 app.open_beside(slot);
             }
         });
@@ -538,7 +391,7 @@ impl App {
         if let Some(picker) = &mut self.picker {
             picker.selected = if filter.is_empty() { listed.iter().position(|&index| super::Target::Session(index) == current).unwrap_or(0) } else { 0 };
             picker.delete = Some(|app, choice| {
-                if let Some(slot) = number(&choice).and_then(|place| app.listed().get(place).copied())
+                if let Some(slot) = number(&choice).and_then(|place| app.resume_listed().get(place).copied())
                     && let Some(error) = app.delete(slot)
                 {
                     app.report(error);
@@ -548,86 +401,70 @@ impl App {
         }
     }
 
-    pub(super) fn projects_ready(&mut self, mut recent: Vec<crate::host::SessionSummary>) {
-        let mut dirs = vec![super::render::home_relative(self.focus_cwd())];
-        if !dirs.iter().any(|dir| dir == "~") { dirs.push("~".into()); }
-        recent.sort_by_key(|summary| std::cmp::Reverse(summary.modified));
-        for dir in recent.into_iter().map(|summary| summary.cwd).filter(|dir| !dir.starts_with(&self.host.agent_dir)).chain(git_repositories(&crate::config::home())) {
-            let dir = super::render::home_relative(&dir);
+    // /new's directories, with '~' naming this list's host's home, not the window's.
+    pub(super) fn projects_ready(&mut self, node: Option<String>, home: Option<std::path::PathBuf>, mut recent: Vec<crate::listing::Row>, repositories: Vec<std::path::PathBuf>) {
+        let base = self.host_base(node.as_deref());
+        let named = |dir: &Path| home.as_ref().and_then(|home| dir.strip_prefix(home).ok()).map_or_else(|| dir.display().to_string(), |rest| Path::new("~").join(rest).display().to_string());
+        let mut dirs = vec![named(&base)];
+        if dirs[0] != "~" { dirs.push("~".into()); }
+        recent.sort_by_key(|row| std::cmp::Reverse(row.modified_ms));
+        for dir in recent.into_iter().map(|row| row.cwd).chain(repositories) {
+            let dir = named(&dir);
             if !dirs.contains(&dir) { dirs.push(dir); }
         }
-        let filter = self.picker.as_ref().map(|picker| picker.filter.clone()).unwrap_or_default();
-        self.pick("new session in · first choice: here · ~ is home · or type any path, then flags: --model --effort --pair --name …", dirs, &filter, |app, typed| { app.command(&format!("new {typed}")); });
-        let base = self.base_dir();
-        if let Some(picker) = &mut self.picker { picker.free = Some(base); }
-    }
-
-    // A directory typed or picked: ~ is home; a relative one is looked for from the focused
-    // session's directory, then from home (so "projects/x" finds ~/projects/x).
-    fn directory(&self, typed: &str) -> Result<std::path::PathBuf, String> {
-        let base = self.base_dir();
-        resolve_directory(typed, &base).ok_or_else(|| format!("No directory {typed} (looked in {} and {})", base.display(), crate::config::home().display()))
-    }
-
-    // Where a typed path starts from: the focused session's directory, else piccosta's.
-    fn base_dir(&self) -> std::path::PathBuf {
-        if self.focus_cwd().as_os_str().is_empty() { self.host.cwd.clone() } else { self.focus_cwd().to_path_buf() }
-    }
-
-    // Set this session's level and save it as the model's. tell reports the accepted level.
-    fn set_thinking(&mut self, level: String) {
-        let saved = crate::config::remember_thinking_level(&self.host.agent_dir, &self.current().model, Some(&level));
-        self.tell(Command::Thinking(level));
-        if let Err(error) = saved { self.notice = Some(error); }
+        self.pick("new session in · first choice: here · ~ is home · or type any path, then flags: --model --effort --pair --name …", dirs, "", |app, typed| { app.command(&format!("new {typed}")); });
+        if let Some(picker) = &mut self.picker { picker.free = Some(super::Folders { base, node, session: true, ..Default::default() }); }
     }
 
     // Every project's sessions, newest first, each with its directory. One picked opens in this
     // pane, in its own directory, and joins the sidebar.
     fn all_sessions(&mut self, filter: &str) {
-        self.request_listing(super::listing::Kind::Resume(true), filter);
+        self.host_list(super::remote::Picked::All, filter);
     }
 
-    pub(super) fn all_sessions_ready(&mut self, mut found: Vec<crate::host::SessionSummary>, filter: &str) {
+    pub(super) fn all_sessions_ready(&mut self, node: Option<String>, mut found: Vec<crate::listing::Row>, filter: &str) {
         if !filter.is_empty() {
-            let ids: Vec<_> = found.iter().filter(|summary| summary.id.starts_with(filter)).collect();
-            if let [summary] = ids.as_slice() {
-                self.resume_path(summary.path.clone());
+            let ids: Vec<_> = found.iter().filter(|row| row.id.starts_with(filter)).collect();
+            if let [row] = ids.as_slice() {
+                let row = (*row).clone();
+                self.resume_row(node.as_deref(), &row);
                 return;
             }
             // An ambiguous id remains a choice of ids, not a coincidental title match.
             if !ids.is_empty() {
-                found.retain(|summary| summary.id.starts_with(filter));
+                found.retain(|row| row.id.starts_with(filter));
             }
         }
         // Grouped by project: projects in the order of their newest session, newest first in each.
         let mut projects: Vec<std::path::PathBuf> = Vec::new();
-        for summary in &found {
-            if !projects.contains(&summary.cwd) {
-                projects.push(summary.cwd.clone());
+        for row in &found {
+            if !projects.contains(&row.cwd) {
+                projects.push(row.cwd.clone());
             }
         }
-        found.sort_by_key(|summary| projects.iter().position(|project| *project == summary.cwd));
-        let items = found.iter().enumerate().map(|(place, summary)| {
-            format!("{} · {} · {} · {} · {}", place + 1, super::render::home_relative(&summary.cwd), summary.title, summary.id, ago(&summary.path))
+        found.sort_by_key(|row| projects.iter().position(|project| *project == row.cwd));
+        let modified = |row: &crate::listing::Row| row.modified_ms.and_then(|at| std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_millis(u64::try_from(at).ok()?)));
+        let items = found.iter().enumerate().map(|(place, row)| {
+            format!("{} · {} · {} · {} · {}", place + 1, super::render::home_relative(&row.cwd), row.title, row.id, modified(row).map_or(String::new(), ago))
         });
         let items = items.collect();
-        self.found = found.into_iter().map(|summary| summary.path.canonicalize().unwrap_or(summary.path)).collect();
+        self.found = (node, found);
         self.pick("every project's sessions", items, filter, |app, choice| {
-            if let Some(path) = number(&choice).and_then(|place| app.found.get(place).cloned()) {
-                app.resume_path(path);
+            if let Some(row) = number(&choice).and_then(|place| app.found.1.get(place).cloned()) {
+                let node = app.found.0.clone();
+                app.resume_row(node.as_deref(), &row);
             }
         });
     }
 
-    fn resume_path(&mut self, path: std::path::PathBuf) {
-        let path = path.canonicalize().unwrap_or(path);
-        if self.slots.iter().any(|slot| slot.path.as_ref() == Some(&path) && slot.closing) { self.notice = Some("The session is still closing.".into()); return; }
-        crate::session::set_closed(&self.host.agent_dir, &path, false);
-        self.closed.remove(&path);
-        let slot = self.slots.iter().position(|slot| slot.path.as_ref() == Some(&path)).unwrap_or_else(|| {
-            self.slots.push(super::Slot::new(Some(path), super::NEW_TITLE.into()));
-            self.slots.len() - 1
-        });
+    // Open a host's session beside the focused one (None: this machine's), opening it again on its
+    // host when it was closed.
+    fn resume_row(&mut self, node: Option<&str>, row: &crate::listing::Row) {
+        let ours = |slot: &super::Slot| slot.remote.as_ref().map(|remote| remote.node.as_str()) == node;
+        if self.slots.iter().any(|slot| ours(slot) && slot.path.as_ref() == Some(&row.file) && slot.closing) { self.notice = Some("The session is still closing.".into()); return; }
+        if row.closed { self.host_ask(node.map(str::to_string), serde_json::json!({"do": "reopen", "id": row.id}), crate::attach::client::SHORT_REPLY, super::remote::Reply::Done); }
+        let slot = self.row_slot(node, row);
+        self.slots[slot].closed = false;
         self.open_beside(slot);
     }
 
@@ -647,11 +484,10 @@ impl App {
         }
     }
 
-    // Deletion uses the acknowledged close path, then trashes the file under its lease. Keep
-    // unsent input rather than dropping it with the view; pending deliveries finish first.
+    // Deletion stops the runtime before trashing the file under its lease. The close reply keeps
+    // any draft in a fresh session, so a draft doesn't have to prevent deletion.
     fn delete(&mut self, slot: usize) -> Option<String> {
         if self.slots[slot].closing { return Some("The session already has a close or deletion pending.".into()); }
-        if !self.slots[slot].draft.text.is_empty() { return Some("Draft kept; send or clear it before deleting the session.".into()); }
         self.slots[slot].deleting = true;
         self.request_close(slot);
         None
@@ -661,7 +497,9 @@ impl App {
     pub(super) fn report(&mut self, text: String) {
         let pane = self.focus;
         self.panes[pane].scroll = 0;
-        if matches!(self.panes[self.focus].target, super::Target::Scratchpad(_)) { self.notice = Some(text); }
+        // A report belongs in a conversation. With a scratchpad, a terminal or files in focus there is none
+        // to put it in, so it goes on the status line.
+        if !matches!(self.panes[self.focus].target, super::Target::Session(_)) { self.notice = Some(text); }
         else { self.focused().messages.push(report_message(text)); }
     }
 
@@ -669,11 +507,12 @@ impl App {
         let slot = self.current();
         let file = slot.path.as_ref().map_or("not saved yet".to_string(), |path| path.display().to_string());
         let tex = if self.tex.images() { "typeset images" } else { "Unicode text" };
-        // What idle compaction did last, or why not, while this piccosta runs the session.
-        let idle = crate::runtime::idle_note(&slot.id).map_or(String::new(), |note| format!("\nidle compaction: {note}"));
+        // What idle compaction did last, or why not, and where its host keeps its sessions.
+        let idle = slot.host_said["idleNote"].as_str().map_or(String::new(), |note| format!("\nidle compaction: {note}"));
+        let agent_dir = slot.host_said["agentDir"].as_str().unwrap_or("its host hasn't said");
         format!(
             "model      {}\nthinking   {}\nsession    {}\nfile       {file}\ncwd        {}\n{}\ncost       {}\nagent dir  {}\nTeX        {tex}{idle}",
-            slot.model, slot.thinking, slot.title, slot.cwd.display(), self.context(), slot.cost.dollars(4), self.host.agent_dir.display()
+            slot.model, slot.thinking, slot.title, slot.cwd.display(), self.context(), slot.cost.dollars(4), agent_dir
         )
     }
 
@@ -686,217 +525,143 @@ impl App {
         format!("context    {} of {} tokens ({:.1}%)\n           {}{}", slot.context_tokens, slot.context_window, share * 100.0, "█".repeat(filled), "░".repeat(bar_cells - filled))
     }
 
-    // Every connected plan's usage, then the tokens and cost over every response this pane has shown.
-    // The session file's whole count, as rpc's get_session_stats gives it (compactions and earlier
-    // branches included); an unsaved session has only what this pane holds.
-    fn usage(&self) -> String {
+    // Ask the focused session's host about the session's whole file (inspect.rs at the crate's root):
+    // its prompts (/rewind), a reply (/copy), its Markdown (/export), its usage (/usage, /cost) or its
+    // directory's changes (/diff). The answer is shown when it comes (inspected).
+    fn inspect(&mut self, what: &'static str, mut request: Value) {
         let slot = self.current();
-        let plans = Some(crate::scale::report(&self.host.agent_dir)).filter(|plans| !plans.is_empty()).map_or(String::new(), |plans| plans + "\n\n");
-        let Some(session) = slot.path.as_deref().and_then(|path| Session::open(path, &slot.cwd).ok()) else {
-            return format!("{plans}nothing saved yet; this pane's responses cost {}", slot.cost.dollars(4));
-        };
-        let stats = crate::rpc::session_stats(&session);
-        let number = |key: &str| stats.get(key).and_then(Value::as_u64).unwrap_or(0);
-        let tokens = |key: &str| {
-            let known = stats.get("tokens").and_then(|tokens| tokens.get(key)).and_then(Value::as_u64).unwrap_or(0);
-            match (known, stats.get("tokensUnknown") == Some(&Value::Bool(true))) {
-                (0, true) => "unknown".into(),
-                (_, true) => format!("{known} + unknown"),
-                (_, false) => known.to_string(),
+        if slot.path.is_none() { self.notice = Some("Nothing saved yet.".into()); return; }
+        (request["do"], request["id"], request["what"]) = ("inspect".into(), slot.id.clone().into(), what.into());
+        let (node, ticket) = (slot.remote.as_ref().map(|remote| remote.node.clone()), std::sync::Arc::downgrade(&slot.incarnation));
+        self.host_ask(node, request, crate::attach::client::SHORT_REPLY, move |answer| super::remote::Reply::Inspected(ticket, what, answer));
+    }
+
+    // What a host said of a session's file (inspect), for the slot it was asked for while it's the one
+    // in front.
+    pub(super) fn inspected(&mut self, slot: usize, what: &str, answer: Value) {
+        match what {
+            "prompts" => {
+                let prompts: Vec<(Option<String>, String)> = answer["prompts"].as_array().into_iter().flatten().map(|prompt| (prompt["parentId"].as_str().map(str::to_string), prompt["text"].as_str().unwrap_or_default().to_string())).collect();
+                let items = prompts.iter().enumerate().rev().map(|(index, (_, text))| format!("{} · {}", index + 1, super::render::fit(text.lines().next().unwrap_or(""), ITEM_CHARS))).collect();
+                self.rewind = prompts;
+                self.pick("rewind to before", items, "", |app, choice| {
+                    if let Some(index) = number(&choice) && let Some((parent, text)) = app.rewind.get(index).cloned() {
+                        app.fork(Some(parent), String::new(), text, Some(index + 1));
+                    }
+                });
             }
-        };
-        format!(
-            "{plans}responses   {}\ntool calls  {}\ninput       {}\noutput      {}\ncache read  {}\ncache write {}\ncost        {}",
-            number("assistantMessages"), number("toolCalls"), tokens("input"), tokens("output"), tokens("cacheRead"), tokens("cacheWrite"),
-            crate::provider::responses::dollars(stats.get("cost").and_then(Value::as_f64).unwrap_or(0.0), stats.contains_key("costUnknown"), 4)
-        )
-    }
-
-    // The working tree's changes, as `git diff` shows them, then the untracked files.
-    fn diff(&mut self) {
-        let git = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(&self.current().cwd).args(args).output();
-        // Against HEAD, so staged changes show too; a repo with no commit yet has only the index.
-        let has_head = git(&["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok_and(|out| out.status.success());
-        let changes = match git(if has_head { &["--no-pager", "diff", "--no-color", "HEAD"] } else { &["--no-pager", "diff", "--no-color"] }) {
-            Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
-            Ok(out) => {
-                self.notice = Some(String::from_utf8_lossy(&out.stderr).lines().next().unwrap_or("git diff failed").to_string());
-                return;
-            }
-            Err(error) => {
-                self.notice = Some(format!("git: {error}"));
-                return;
-            }
-        };
-        let untracked = git(&["ls-files", "--others", "--exclude-standard"]).map(|out| String::from_utf8_lossy(&out.stdout).into_owned()).unwrap_or_default();
-        // New files with their contents, as Codex's /diff shows them (diff --no-index exits 1 when
-        // the files differ, which they always do here).
-        let mut lines: Vec<String> = changes.lines().map(str::to_string).collect();
-        for path in untracked.lines() {
-            let added = git(&["--no-pager", "diff", "--no-color", "--no-index", "--", crate::platform::NULL, path]).map(|out| String::from_utf8_lossy(&out.stdout).into_owned()).unwrap_or_default();
-            lines.extend(added.lines().map(str::to_string));
-        }
-        if lines.is_empty() {
-            self.notice = Some("No changes.".into());
-            return;
-        }
-        let more = lines.len().saturating_sub(DIFF_MAX_LINES);
-        lines.truncate(DIFF_MAX_LINES);
-        if more > 0 {
-            lines.push(format!("… {more} more lines"));
-        }
-        self.report(lines.join("\n"));
-    }
-
-    // The nth latest response's text to the clipboard (1 is the last).
-    fn copy(&mut self, argument: &str) {
-        let nth = argument.parse::<usize>().unwrap_or(1).max(1);
-        let text = self.current().messages.iter().rev().filter_map(|message| match message {
-            AgentMessage::Assistant(assistant) => Some(text_of(&assistant.content)),
-            _ => None,
-        }).filter(|text| !text.is_empty()).nth(nth - 1);
-        self.notice = Some(match text {
-            Some(text) => format!("Copied {} characters ({}).", text.chars().count(), super::clip::copy(&text)),
-            None => "No response to copy.".into(),
-        });
-    }
-
-    // The conversation as Markdown: to the file named, else next to the work, named after the session.
-    fn export(&mut self, argument: &str) {
-        let slot = self.current();
-        let name = slot.path.as_ref().and_then(|path| path.file_stem()).map_or("piccosta-session".to_string(), |stem| stem.to_string_lossy().into_owned());
-        let path = if argument.is_empty() { slot.cwd.join(format!("{name}.md")) } else { slot.cwd.join(argument) };
-        // The default name is never written over; a name given is what the user asked for.
-        if argument.is_empty() && path.exists() {
-            self.notice = Some(format!("{} exists; /export <file> to write somewhere else", path.display()));
-            return;
-        }
-        let text = markdown(&slot.messages);
-        self.notice = Some(match std::fs::write(&path, text) {
-            Ok(()) => format!("Wrote {}", path.display()),
-            Err(error) => format!("Could not write {}: {error}", path.display()),
-        });
-    }
-
-    // A copy of this session up to `leaf` (its end when None), opened in this pane, named `name`
-    // when one is given, with `draft` in its editor.
-    fn fork(&mut self, leaf: Option<Option<String>>, name: String, draft: String) {
-        let Some(path) = self.current().path.clone() else {
-            self.notice = Some("Nothing to copy yet.".into());
-            return;
-        };
-        let rewinding = leaf.is_some();
-        let forked = Session::open(&path, &self.current().cwd).map_err(|error| error.to_string()).and_then(|source| {
-            let leaf = leaf.unwrap_or_else(|| source.leaf_id().map(str::to_string));
-            source.branch(leaf.as_deref(), &self.host.session_dir).map_err(|error| error.to_string())
-        });
-        // A copy with no conversation in it was never written: a new session is the same thing.
-        let opened = match forked {
-            Ok(session) => match session.file().map(Path::to_path_buf) {
-                Some(file) => self.open(Some(file), None, None).map(Some),
-                None => Ok(self.new_session()),
+            "reply" => self.notice = Some(match answer["reply"].as_str() {
+                Some(text) => format!("Copied {} characters ({}).", text.chars().count(), super::clip::copy(text)),
+                None => "No response to copy.".into(),
+            }),
+            "export" => self.notice = Some(format!("Wrote {}", answer["wrote"].as_str().unwrap_or_default())),
+            "timer" => { self.notice = None; self.slots[slot].messages.push(report_message(answer["report"].as_str().unwrap_or_default().to_string())); }
+            "call" => self.notice = Some(answer["warning"].as_str().map_or_else(|| "Done.".to_string(), str::to_string)),
+            "diff" => match answer["diff"].as_str().filter(|diff| !diff.is_empty()) {
+                Some(diff) => self.report(diff.trim_end().to_string()),
+                None => self.notice = Some("No changes.".into()),
             },
-            Err(error) => Err(error),
-        };
-        match opened {
-            Ok(Some(slot)) => {
-                let printed = self.printed.1;
-                self.show(slot);
-                // --inline: what the copy shares with this session is in the scrollback already, and
-                // a rewind says where it went back to before what follows (inline.rs).
-                if self.inline {
-                    let messages = &self.slots[slot].messages;
-                    let prompts = messages.iter().filter(|message| matches!(message, AgentMessage::User(_))).count();
-                    // A fork keeps what was printed of a reply it shares; a rewind starts over.
-                    (self.printed, self.streamed) = ((slot, printed.min(messages.len())), if rewinding { Default::default() } else { self.streamed });
-                    self.rewound = rewinding.then(|| format!("rewound to before prompt {}", prompts + 1));
-                }
-                if !name.is_empty() {
-                    self.focused().title = name.clone();
-                    self.tell(Command::Name(name));
-                }
-                self.focused().draft.insert(&draft);
-            }
-            Ok(None) => {}
-            Err(error) => self.notice = Some(error),
-        }
-    }
-
-    // Choose one of this session's prompts; the copy ends just before it.
-    fn rewind(&mut self) {
-        let Some(path) = self.current().path.clone() else {
-            self.notice = Some("Nothing to rewind yet.".into());
-            return;
-        };
-        let session = match Session::open(&path, &self.current().cwd) {
-            Ok(session) => session,
-            Err(error) => {
-                self.notice = Some(error.to_string());
-                return;
-            }
-        };
-        self.rewind = session
-            .path_to_leaf()
-            .into_iter()
-            .filter_map(|entry| match entry {
-                SessionEntry::Message { base, message: AgentMessage::User(user) } => Some((base.parent_id.clone(), user.content.text())),
-                _ => None,
-            })
-            .collect();
-        let items = self.rewind.iter().enumerate().rev().map(|(index, (_, text))| format!("{} · {}", index + 1, super::render::fit(text.lines().next().unwrap_or(""), ITEM_CHARS))).collect();
-        self.pick("rewind to before", items, "", |app, choice| {
-            if let Some((parent, text)) = number(&choice).and_then(|index| app.rewind.get(index).cloned()) {
-                app.fork(Some(parent), String::new(), text);
-            }
-        });
-    }
-}
-
-// The number a list entry starts with ("3 · title"), as an index.
-// How deep under home to look for git repositories (~/projects/x/y is depth 3), and folders that
-// never hold one worth starting a session in.
-const REPOSITORY_DEPTH: usize = 3;
-const NOT_PROJECTS: [&str; 6] = ["node_modules", "target", "build", "venv", "__pycache__", "dist"];
-
-// A directory typed for a new session: ~ is home; else it's looked for from `base` (the focused
-// session's directory), then from home. Output: the directory, links followed, when it's there.
-pub(super) fn resolve_directory(typed: &str, base: &Path) -> Option<std::path::PathBuf> {
-    let home = crate::config::home();
-    // A trailing separator goes, but a root stays one: / here, D:/ or D:\ on Windows.
-    let trimmed = typed.trim_end_matches(['/', std::path::MAIN_SEPARATOR]);
-    let typed = if trimmed.is_empty() || trimmed.ends_with(':') { typed } else { trimmed };
-    let expanded = crate::tools::paths::expand_home(typed);
-    [base.join(&expanded), home.join(&expanded)].into_iter().find_map(|dir| dir.canonicalize().ok().filter(|dir| dir.is_dir()))
-}
-
-// The git repositories under `dir`, down to REPOSITORY_DEPTH, by name; hidden folders skipped, and
-// a repository's own folders not searched. Only folder names are read.
-fn git_repositories(dir: &Path) -> Vec<std::path::PathBuf> {
-    fn walk(dir: &Path, depth: usize, found: &mut Vec<std::path::PathBuf>) {
-        let Ok(entries) = std::fs::read_dir(dir) else { return };
-        let entries: Vec<std::fs::DirEntry> = entries.flatten().collect();
-        if entries.iter().any(|entry| entry.file_name() == ".git") {
-            found.push(dir.to_path_buf());
-            return;
-        }
-        if depth == 0 {
-            return;
-        }
-        for entry in entries {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if entry.file_type().is_ok_and(|kind| kind.is_dir()) && !name.starts_with('.') && !NOT_PROJECTS.contains(&name.as_str()) {
-                walk(&entry.path(), depth - 1, found);
+            _ => {
+                let plans = answer["plans"].as_str().filter(|plans| !plans.is_empty()).map_or(String::new(), |plans| format!("{plans}\n\n"));
+                let stats = answer["stats"].as_object().cloned().unwrap_or_default();
+                let number = |key: &str| stats.get(key).and_then(Value::as_u64).unwrap_or(0);
+                let tokens = |key: &str| {
+                    let known = stats.get("tokens").and_then(|tokens| tokens.get(key)).and_then(Value::as_u64).unwrap_or(0);
+                    match (known, stats.get("tokensUnknown") == Some(&Value::Bool(true))) {
+                        (0, true) => "unknown".into(),
+                        (_, true) => format!("{known} + unknown"),
+                        (_, false) => known.to_string(),
+                    }
+                };
+                let report = format!(
+                    "{plans}responses   {}\ntool calls  {}\ninput       {}\noutput      {}\ncache read  {}\ncache write {}\ncost        {}",
+                    number("assistantMessages"), number("toolCalls"), tokens("input"), tokens("output"), tokens("cacheRead"), tokens("cacheWrite"),
+                    crate::provider::responses::dollars(stats.get("cost").and_then(Value::as_f64).unwrap_or(0.0), stats.contains_key("costUnknown"), 4)
+                );
+                if self.panes.iter().any(|pane| pane.target == super::Target::Session(slot)) { self.slots[slot].messages.push(report_message(report)); } else { self.notice = Some(report); }
             }
         }
     }
-    let mut found = Vec::new();
-    walk(dir, REPOSITORY_DEPTH, &mut found);
-    found.sort();
-    found
+
+    // The scale as `node`'s host has it, opened in the user's editor as a local copy (EditBuffer).
+    pub(super) fn edit_scale(&mut self, node: Option<String>, answer: Result<Value, String>) {
+        let made = answer.and_then(|answer| super::EditBuffer::new(&self.host.agent_dir, "json", answer["text"].as_str().unwrap_or_default()).map(|buffer| (answer["revision"].as_str().unwrap_or_default().to_string(), buffer)));
+        match made {
+            Ok((revision, buffer)) => self.edit = Some(super::Edit::Scale(node, revision, buffer)),
+            Err(error) => self.notice = Some(format!("Cannot open the scale: {error}")),
+        }
+    }
+
+    // The edited scale back to its host, written there only if it's still what was read (revision).
+    // Output: the line to show meanwhile.
+    pub(super) fn save_scale(&self, node: Option<String>, revision: String, buffer: super::EditBuffer) -> String {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let text = match std::fs::read(&buffer.path) {
+            Ok(text) => text,
+            Err(error) => return format!("Cannot read the edited copy: {error}; kept at {}", buffer.keep().display()),
+        };
+        if crate::attach::anchor_hash(&text) == buffer.original { return "The scale is unchanged.".into(); }
+        let request = serde_json::json!({"do": "host", "what": "scale", "revision": revision, "text64": STANDARD.encode(text)});
+        let path = buffer.keep();
+        self.host_ask(node, request, crate::attach::client::SHORT_REPLY, move |answer| super::remote::Reply::EditSaved(None, path, answer));
+        "Saving the scale…".into()
+    }
+
+    // Ask the focused pane's host (this machine's when it isn't a session's) something about itself;
+    // its answer is a report or a line (Reply::Said).
+    fn ask_host(&mut self, request: Value) {
+        let node = self.pane_place().0.map(str::to_string);
+        self.host_ask(node, request, crate::attach::client::SHORT_REPLY, super::remote::Reply::Said);
+    }
+
+    // Ask the focused session's host to do something for it (`request`, the session named in it):
+    // a timer or a call. What it says comes back as `what` (inspected).
+    fn ask_host_of_session(&mut self, what: &'static str, mut request: Value) {
+        let slot = self.current();
+        // A timer is the session's, and a call is with it (or the assistant): one not made yet has
+        // neither. A hangup names no session.
+        let named = request.get("id").is_some() || what == "timer";
+        if named && slot.path.is_none() { self.notice = Some("Send it a message first: that makes the session.".into()); return; }
+        if what == "timer" { request["id"] = slot.id.clone().into(); }
+        let (node, ticket) = (slot.remote.as_ref().map(|remote| remote.node.clone()), std::sync::Arc::downgrade(&slot.incarnation));
+        self.notice = Some(if what == "call" { "Asking its host…" } else { "Asking its host for its timers…" }.into());
+        self.host_ask(node, request, crate::attach::client::SHORT_REPLY, move |answer| super::remote::Reply::Inspected(ticket, what, answer));
+    }
+
+    // A copy of the focused session, made by its host, up to just before the entry `before` names
+    // (the start when that's None inside; the end when it's None), shown in this pane, named `name`
+    // when one is given, with `draft` in its editor. `rewound`: the prompt it goes back to before.
+    fn fork(&mut self, before: Option<Option<String>>, name: String, draft: String, rewound: Option<usize>) {
+        let source = self.current();
+        if source.path.is_none() { self.notice = Some("Nothing to copy yet.".into()); return; }
+        let mut request = serde_json::json!({"do": "new", "from": source.id, "name": Some(&name).filter(|name| !name.is_empty())});
+        if let Some(before) = &before { request["before"] = serde_json::json!(before); }
+        let node = source.remote.as_ref().map(|remote| remote.node.clone());
+        let title = if name.is_empty() { super::NEW_TITLE.to_string() } else { name };
+        let copy = super::Slot { cwd: source.cwd.clone(), remote: source.remote.clone(), model: source.model.clone(), thinking: source.thinking.clone(), opened: true, sending: 1, ..super::Slot::new(None, title) };
+        let printed = self.printed.1;
+        self.slots.push(copy);
+        let slot = self.slots.len() - 1;
+        self.slots[slot].draft.insert(&draft);
+        self.show(slot);
+        // --inline: what the copy shares with this session is in the scrollback already, and a
+        // rewind says where it went back to before what follows (inline.rs).
+        if self.inline {
+            (self.printed, self.streamed) = ((slot, if rewound.is_some() { 0 } else { printed }), if rewound.is_some() { Default::default() } else { self.streamed });
+            self.inline_notes.clear();
+            if rewound.is_some() {
+                self.inline_compaction_seen.clear();
+            }
+            self.rewound = rewound.map(|prompt| format!("rewound to before prompt {prompt}"));
+        }
+        let ticket = std::sync::Arc::downgrade(&self.slots[slot].incarnation);
+        self.host_ask(node, request, crate::attach::client::SHORT_REPLY, move |made| super::remote::Reply::Made(ticket, made));
+    }
 }
+
 
 // A line split into words at spaces, with a "quoted part" kept as one word (a --name with spaces).
-fn words(line: &str) -> Vec<String> {
+pub(super) fn words(line: &str) -> Vec<String> {
     let mut words = vec![String::new()];
     let mut quoted = false;
     for character in line.chars() {
@@ -912,7 +677,17 @@ fn words(line: &str) -> Vec<String> {
 
 // A report, as the pane keeps it: shown, never sent to the model.
 pub(super) fn report_message(text: String) -> AgentMessage {
-    AgentMessage::Custom(CustomMessage { custom_type: REPORT.into(), origin: crate::message::InputOrigin::Harness { name: REPORT.into() }, content: TextOrBlocks::Text(text), display: true, details: None, timestamp: crate::clock::now_ms() })
+    AgentMessage::Custom(CustomMessage { custom_type: REPORT.into(), origin: crate::message::InputOrigin::Harness { name: REPORT.into() }, content: TextOrBlocks::Text(text), display: true, details: None, timestamp: crate::clock::now_ms(), steer_id: None })
+}
+
+// A transient event notice shown once in the pane and not re-appended on `Mode::Replace`.
+pub(super) fn event_report_message(text: String) -> AgentMessage {
+    AgentMessage::Custom(CustomMessage { custom_type: EVENT_REPORT.into(), origin: crate::message::InputOrigin::Harness { name: EVENT_REPORT.into() }, content: TextOrBlocks::Text(text), display: true, details: None, timestamp: crate::clock::now_ms(), steer_id: None })
+}
+
+// Whether `message` is a report this pane made (report_message), which no session holds.
+pub(super) fn is_report(message: &AgentMessage) -> bool {
+    matches!(message, AgentMessage::Custom(custom) if custom.custom_type == REPORT)
 }
 
 // The command names that start with what's typed, in /help's order (for tab).
@@ -936,115 +711,13 @@ pub(super) fn toward_descent(draft: &str) -> bool {
     draft.len() >= 2 && DESCENT_NAME.starts_with(draft)
 }
 
-// How long ago a file last changed: "3m ago".
-fn ago(path: &Path) -> String {
-    let modified = path.metadata().and_then(|metadata| metadata.modified()).ok();
-    let elapsed = modified.and_then(|modified| modified.elapsed().ok()).unwrap_or_default();
+// How long ago a time was, as a picker says it: "3m ago".
+fn ago(modified: std::time::SystemTime) -> String {
+    let elapsed = modified.elapsed().unwrap_or_default();
     format!("{} ago", super::render::duration(elapsed))
 }
 
+// The number a list entry starts with ("3 · title"), as an index.
 fn number(choice: &str) -> Option<usize> {
     choice.split(' ').next()?.parse::<usize>().ok()?.checked_sub(1)
-}
-
-fn text_of(content: &[Content]) -> String {
-    content.iter().filter_map(|block| if let Content::Text { text, .. } = block { Some(text.as_str()) } else { None }).collect::<Vec<_>>().join("")
-}
-
-// The conversation as Markdown: prompts, responses, each tool call and what it returned.
-fn markdown(messages: &[AgentMessage]) -> String {
-    let mut out = String::new();
-    for message in messages {
-        match message {
-            AgentMessage::User(user) => out.push_str(&format!("## You\n\n{}\n\n", user.content.text())),
-            AgentMessage::Assistant(assistant) => {
-                out.push_str("## Assistant\n\n");
-                for block in &assistant.content {
-                    match block {
-                        Content::Text { text, .. } => out.push_str(&format!("{text}\n\n")),
-                        Content::ToolCall { name, arguments, .. } => out.push_str(&format!("`{name}` {}\n\n", Value::Object(arguments.clone()))),
-                        _ => {}
-                    }
-                }
-            }
-            AgentMessage::ToolResult(result) => out.push_str(&format!("```\n{}\n```\n\n", TextOrBlocks::Blocks(result.content.clone()).text())),
-            _ => {}
-        }
-    }
-    out
-}
-
-// A session's file to the trash, with the Claude bridge's record of it beside it; a socket a
-// piccosta that died left there goes. The session's own file goes last, so a piccosta stopped
-// partway leaves the session listed where it was. When one can't go, the ones already moved come
-// back; nothing is ever deleted outright. Output: Ok when they all went, else what happened, naming
-// any file that couldn't come back and where it is.
-pub(crate) fn trash_session(path: &Path) -> Result<(), String> {
-    let target = crate::tools::paths::canonical(path);
-    let _ownership = crate::runtime::deletion_guard(path)?;
-    crate::ipc::remove(path);
-    let [sidecar, journal_lock] = crate::provider::claude::sidecars(path);
-    let beside = [sidecar, journal_lock, std::path::PathBuf::from(format!("{}{}", path.display(), crate::runtime::OWNERSHIP_SUFFIX))];
-    let mut moved: Vec<(&Path, (std::path::PathBuf, std::path::PathBuf))> = Vec::new();
-    for file in beside.iter().map(|file| file.as_path()).filter(|file| file.exists()).chain(std::iter::once(path)) {
-        let Some(went) = trash(file) else {
-            let stuck: Vec<String> = moved
-                .into_iter()
-                .filter_map(|(file, (into, info))| match std::fs::rename(&into, file) {
-                    Ok(()) => std::fs::remove_file(&info).err().map(|_| format!("{} has a stale trash entry {}", file.display(), info.display())),
-                    Err(error) => Some(format!("{} is in the trash as {} ({error})", file.display(), into.display())),
-                })
-                .collect();
-            let left = if stuck.is_empty() { String::new() } else { format!(", but {}", stuck.join(", and ")) };
-            return Err(format!("Could not move {} to the trash; it's left where it was{left}.", path.display()));
-        };
-        moved.push((file, went));
-    }
-    // Only a completed deletion loses its schedules. A failed move leaves them available in the
-    // session that stayed put; a deleted session has nowhere left for the user to run /timer off.
-    crate::tools::checkin::cancel_all(&crate::config::agent_dir(), &target, true)
-        .map_err(|error| format!("Moved {} to the trash, but could not cancel its timers: {error}", path.display()))
-}
-
-// Move a file to the user's trash the way the freedesktop spec has it ($XDG_DATA_HOME/Trash), so a
-// file manager shows it and can put it back: the file goes into files/, and info/ gets a
-// <name>.trashinfo saying where it came from and when. The info file is claimed first with
-// create_new, as the spec asks, so two deletes never take one name; a name already taken gets .2,
-// .3 and so on. Output: where the file and its info file went, or None when it's still where it
-// was. It is when the rename would cross file systems (the spec's per-volume trash folders aren't
-// done) or the trash can't be written.
-fn trash(file: &Path) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
-    let trash = crate::config::data_home().join("Trash");
-    let (Ok(path), Some(name)) = (std::path::absolute(file), file.file_name()) else { return None };
-    let url = url::Url::from_file_path(&path).ok()?;
-    // The spec has the trash readable by its owner only.
-    if ["files", "info"].iter().any(|folder| crate::platform::private_dir(&trash.join(folder)).is_err()) {
-        return None;
-    }
-    // Path is percent-encoded as in a URL; the date is local time, to the second.
-    let info_text = format!("[Trash Info]\nPath={}\nDeletionDate={}\n", url.path(), &crate::clock::local_now().0[..19]);
-    for number in 1.. {
-        let mut slot = name.to_os_string();
-        if number > 1 {
-            slot.push(format!(".{number}"));
-        }
-        let into = trash.join("files").join(&slot);
-        slot.push(".trashinfo");
-        let info = trash.join("info").join(slot);
-        if into.exists() {
-            continue;
-        }
-        let mut claim = match std::fs::OpenOptions::new().write(true).create_new(true).open(&info) {
-            Ok(claim) => claim,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(_) => return None,
-        };
-        if claim.write_all(info_text.as_bytes()).is_ok() && std::fs::rename(&path, &into).is_ok() {
-            return Some((into, info));
-        }
-        // An info file with no file behind it would show in the trash as a ghost.
-        let _ = std::fs::remove_file(&info);
-        return None;
-    }
-    None
 }

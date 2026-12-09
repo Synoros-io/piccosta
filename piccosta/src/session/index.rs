@@ -4,7 +4,6 @@
 use super::{Cursor, Follower, OpenError, Record, Session, SessionEntry, SessionHeader};
 use crate::{
     host::SessionSummary,
-    manager::Role,
     message::{AgentMessage, Content, Usage},
     provider::responses::Tally,
 };
@@ -20,7 +19,7 @@ use std::{
 };
 
 // Bump when either the stored representation or either accounting reducer changes.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const FILE: &str = "session-index";
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -35,12 +34,11 @@ struct Catalog {
     cursor: Option<Cursor>,
     name: Option<String>,
     prompt: Option<String>,
-    role: Option<Role>,
     detail: Option<Span>,
 }
 impl Catalog {
     fn new(header: SessionHeader) -> Self {
-        Self { header, cursor: None, name: None, prompt: None, role: None, detail: None }
+        Self { header, cursor: None, name: None, prompt: None, detail: None }
     }
     fn add(&mut self, entry: &SessionEntry) {
         match entry {
@@ -49,9 +47,6 @@ impl Catalog {
                 self.prompt = Some(crate::host::prompt_title(user))
             }
             _ => {}
-        }
-        if self.role.is_none() {
-            self.role = crate::manager::entry_role(entry);
         }
     }
     fn summary(&self, path: &Path, modified: SystemTime, closed: bool) -> SessionSummary {
@@ -151,6 +146,9 @@ pub(crate) struct Statistics {
     provider: String,
 }
 impl Statistics {
+    pub(crate) fn cost(&self) -> &Tally {
+        &self.cost
+    }
     fn spent(&mut self, usage: &Usage, provider: &str) {
         self.tokens_unknown |= usage.tokens_unknown;
         if !usage.tokens_unknown {
@@ -209,7 +207,7 @@ struct Envelope {
     catalog: BTreeMap<PathBuf, Catalog>,
 }
 
-pub type Metadata = (Option<Role>, Option<(String, String)>, serde_json::Map<String, Value>);
+pub type Metadata = (Option<(String, String)>, serde_json::Map<String, Value>);
 
 pub struct Index {
     agent_dir: PathBuf,
@@ -277,7 +275,7 @@ impl Index {
         let cursor = Cursor::scan(
             path,
             previous.as_ref(),
-            |line| rich || line.contains("user") || line.contains("session_info") || line.contains("piccosta-manager") || line.contains("\\u"),
+            |line| rich || line.contains("user") || line.contains("session_info") || line.contains("\\u"),
             |record| {
                 changed = true;
                 match record {
@@ -309,14 +307,9 @@ impl Index {
         Ok(())
     }
 
-    pub fn role(&mut self, path: &Path) -> Result<Option<Role>, OpenError> {
-        self.refresh(path, false)?;
-        Ok(self.catalog[path].role)
-    }
-
     pub fn metadata(&mut self, path: &Path) -> Result<Metadata, OpenError> {
         self.refresh(path, true)?;
-        Ok((self.catalog[path].role, self.details[path].model(), self.details[path].stats.value()))
+        Ok((self.details[path].model(), self.details[path].stats.value()))
     }
 
     // The selected transcript is read exactly once. Its cursor and entries seed both sections,

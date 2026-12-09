@@ -719,7 +719,7 @@ impl<'a> StreamState<'a> {
         let index = self.output.content.len();
         match item.get("type").and_then(Value::as_str) {
             Some("reasoning") => {
-                self.output.content.push(Content::Thinking { thinking: String::new(), thinking_signature: None, redacted: None });
+                self.output.content.push(Content::Thinking { thinking: String::new(), thinking_signature: None, redacted: None, update: None });
                 self.slots.insert(output_index, Slot::Thinking(index));
                 send(StreamEvent::ThinkingStart { index });
             }

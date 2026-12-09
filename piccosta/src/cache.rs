@@ -46,6 +46,12 @@ pub fn check(session: &Session, id: &str, current: &AssistantMessage, bridge: Op
     if written <= MISS_MIN_TOKENS {
         return None;
     }
+    // Multi-step external agents (agy-stream) report cumulative token sums across all internal
+    // tool steps in a turn, so a short 2-step turn after a 20-step turn can have `cache_read`
+    // smaller than `before` even when 98%+ of the current turn hit cache.
+    if current.usage.cache_read >= written.saturating_mul(4) {
+        return None;
+    }
     // Walk back to the last response that had a context (one stopped before any usage came has
     // none), noting what came between.
     let (mut compacted, mut prompt_changed) = (false, false);
@@ -115,7 +121,7 @@ pub fn report(agent_dir: &Path, hours: Option<&str>) -> String {
     lines.push(String::new());
     for (time, project, miss) in &misses {
         let when = crate::clock::iso_from_ms(*time);
-        lines.push(format!("{} {project:<20} {}", &when[..16.min(when.len())].replace('T', " "), line(miss).trim_start_matches("cache miss: ")));
+        lines.push(format!("{} {project:<20} {}", when[..16.min(when.len())].replace('T', " "), line(miss).trim_start_matches("cache miss: ")));
     }
     lines.join("\n") + "\n"
 }

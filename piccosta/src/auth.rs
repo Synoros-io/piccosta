@@ -58,6 +58,7 @@ pub enum Owner {
     CodexCli,
     Opencode,
     ClaudeCode,
+    Pi,
 }
 
 // The accounts piccosta logs into, one row each, which everything that names a provider reads:
@@ -75,10 +76,11 @@ pub struct Account {
     pub env_key: Option<&'static str>,
 }
 
-pub const ACCOUNTS: [Account; 3] = [
+pub const ACCOUNTS: [Account; 4] = [
     Account { provider: "openai-codex", plan: "codex", plan_name: "ChatGPT", ask_first: true, owner: Owner::CodexCli, login: "codex login", env_key: None },
     Account { provider: "opencode-go", plan: "opencode-go", plan_name: "opencode Go", ask_first: false, owner: Owner::Opencode, login: "opencode auth login", env_key: Some("OPENCODE_API_KEY") },
     Account { provider: crate::provider::claude::PROVIDER, plan: "claude", plan_name: "Claude", ask_first: true, owner: Owner::ClaudeCode, login: "claude auth login", env_key: None },
+    Account { provider: crate::provider::google_interactions::PROVIDER, plan: "google-ai-ultra", plan_name: "Google AI Ultra", ask_first: true, owner: Owner::Pi, login: "pi auth login google-ai-ultra", env_key: None },
 ];
 
 // A provider's row, when it's one of the accounts piccosta knows.
@@ -153,6 +155,8 @@ pub struct CredentialPaths {
     pub codex_home: PathBuf,
     // $XDG_DATA_HOME/opencode, default ~/.local/share/opencode.
     pub opencode_dir: PathBuf,
+    // $PI_CODING_AGENT_DIR, default ~/.pi/agent.
+    pub pi_agent_dir: PathBuf,
 }
 
 impl CredentialPaths {
@@ -164,6 +168,7 @@ impl CredentialPaths {
             codex_home: std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".codex")),
             // OpenCode keeps its XDG layout on Windows too; our AppData default is only ours.
             opencode_dir: std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local/share")).join("opencode"),
+            pi_agent_dir: crate::provider::google_interactions::pi_agent_dir(),
         }
     }
 }
@@ -181,32 +186,15 @@ fn codex_account_id(access_token: &str) -> Option<String> {
     jwt_claims(access_token)?.get(CODEX_JWT_CLAIM)?.get("chatgpt_account_id")?.as_str().filter(|id| !id.is_empty()).map(str::to_string)
 }
 
-// Drop also runs on cancellation. Child's kill_on_drop handles the direct child; the group/job
-// catches helpers too, but pipe collection must stop even if one escapes into another session.
-struct KeyCommand { pid: u32, start: Option<u64> }
-impl Drop for KeyCommand {
-    fn drop(&mut self) {
-        if crate::proc::group_held(self.pid, self.start) {
-            crate::proc::kill_group(self.pid, crate::proc::KILL);
-        }
-        crate::proc::release(self.pid);
-    }
-}
-
 // Run a models.json `!command` through sh, as pi does. Output: trimmed stdout, never stderr
 // (password managers may put secrets there), with a deadline on both the process and its pipes.
 async fn run_key_command(command: &str) -> Result<String, String> {
     use std::process::Stdio;
     let mut command_line = tokio::process::Command::new("sh");
-    command_line.arg("-c").arg(command).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
-    crate::proc::group(&mut command_line);
-    let mut child = command_line.spawn().map_err(|error| format!("could not run apiKey command: {error}"))?;
-    let pid = child.id().ok_or("apiKey command has no process")?;
-    if let Err(error) = crate::proc::attach(pid) {
-        let _ = child.kill().await;
-        return Err(format!("could not supervise apiKey command: {error}"));
-    }
-    let guard = KeyCommand { pid, start: crate::proc::start(pid as i32) };
+    command_line.arg("-c").arg(command).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    // The group ends with the guard, its helpers too; pipe collection still stops at the deadline
+    // even if one escapes into another session.
+    let (mut child, guard) = crate::proc::Group::spawn(&mut command_line).map_err(|error| format!("could not run apiKey command: {error}"))?;
     let timeout = crate::config::Settings::load(&crate::config::agent_dir(), None).get("auth.commandTimeoutSeconds").and_then(Value::as_u64).filter(|seconds| *seconds > 0).map(Duration::from_secs).unwrap_or(DEFAULT_KEY_COMMAND_TIMEOUT);
     let mut stdout = child.stdout.take().ok_or("apiKey command has no stdout")?;
     let mut output = Vec::new();
@@ -252,8 +240,12 @@ pub(crate) async fn resolve_configured_key(value: &str) -> Result<String, String
 // models.json server with no apiKey at all is asked with no key.
 pub async fn credential_for(provider: &str, config: Option<&ProviderConfig>, paths: &CredentialPaths) -> Result<Credential, String> {
     // A command-owned login never goes through our token store or another agent's OAuth files.
-    if config.is_some_and(|config| config.api.as_deref() == Some(crate::provider::acp_client::API)) {
-        if config.is_none_or(|config| config.command.first().is_none_or(String::is_empty)) { return Err("ACP provider needs command (executable and argv) in models.json".into()); }
+    if config.is_some_and(|config| config.api.as_deref().is_some_and(crate::provider::is_external_agent)) {
+        if config.is_some_and(|config| config.api.as_deref() == Some(crate::provider::acp_client::API))
+            && config.is_none_or(|config| config.command.first().is_none_or(String::is_empty))
+        {
+            return Err("ACP provider needs command (executable and argv) in models.json".into());
+        }
         return Ok(Credential { key: String::new(), account_id: None, origin: None, source: "agent-owned authentication".into() });
     }
     let credential = first_credential(provider, config, paths).await?;
@@ -329,6 +321,11 @@ async fn first_credential(provider: &str, config: Option<&ProviderConfig>, paths
         if let Some(key) = ["opencode", provider].iter().find_map(|name| entries.get(*name)?.get("key")?.as_str()) {
             return Ok(Credential { key: key.to_string(), account_id: None, origin: None, source: format!("{}", opencode_file.display()) });
         }
+    }
+    if owner == Some(&Owner::Pi)
+        && let Some((key, source)) = crate::provider::google_interactions::bearer_from_pi(provider, config, &paths.pi_agent_dir, REFRESH_MARGIN_MS).await?
+    {
+        return Ok(Credential { key, account_id: None, origin: None, source });
     }
 
     // 3. models.json.

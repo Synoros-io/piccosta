@@ -369,6 +369,7 @@ async fn ask() {
         let Some(model) = registry.models().iter().find(|model| model.provider == account.provider) else { continue };
         let _ = match account.owner {
             crate::auth::Owner::ClaudeCode => crate::provider::claude::ask_usage().await,
+            crate::auth::Owner::Pi => Ok(()),
             _ => match crate::auth::credential_for(account.provider, registry.provider_config(account.provider), &paths).await {
                 Ok(credential) if account.owner == crate::auth::Owner::CodexCli => crate::provider::codex::ask_usage(model, &credential).await,
                 Ok(credential) => ask_opencode(&agent_dir, &credential).await,

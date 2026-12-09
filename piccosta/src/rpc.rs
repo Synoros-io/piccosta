@@ -168,7 +168,6 @@ async fn serve(args: crate::cli::Args) -> Result<ExitCode, String> {
     if let Some(task) = live.task {
         let _ = tokio::time::timeout(STOP_WAIT, task).await;
     }
-    crate::voice::shutdown(false).await;
     crate::provider::shutdown().await;
     Ok(ExitCode::from(code))
 }
@@ -185,7 +184,7 @@ fn start(host: &Arc<Host>, inputs: &UnboundedSender<Input>, generation: u64, ses
     // On disk at once: the loop answers get_entries from the file, and T3 Code passes the path to
     // other processes before the first prompt.
     agent.session.persist_now().map_err(|error| format!("could not write the session: {error}"))?;
-    agent.set_gate(approval_gate(inputs, host.yolo));
+    agent.set_gate(approval_gate(inputs, host.yolo), approval_policy(host.yolo).0);
     let questions = inputs.clone();
     agent.set_interaction(Arc::new(move |request| {
         let questions = questions.clone();
@@ -198,7 +197,7 @@ fn start(host: &Arc<Host>, inputs: &UnboundedSender<Input>, generation: u64, ses
     let reports = inputs.clone();
     let (handle, id, file, name) = (agent.handle(), agent.session.id().to_string(), agent.session.file().map(PathBuf::from), crate::host::name(&agent.session));
     let (memory, model, thinking, auto_compaction) = (agent.session.file().is_none().then(|| agent.session.clone()), agent.model().clone(), agent.thinking_level().to_string(), agent.auto_compaction());
-    let (commands, task) = crate::runtime::spawn(host.clone(), agent, shared.clone(), false, false, move |done| {
+    let (commands, task, _) = crate::runtime::spawn(host.clone(), agent, shared.clone(), false, false, move |done| {
         let _ = reports.send(Input::Done(generation, Box::new(done)));
     });
     let task = Some(task);

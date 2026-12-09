@@ -90,7 +90,9 @@ pub fn transform_messages(
                     .content
                     .iter()
                     .filter_map(|block| match block {
-                        Content::Thinking { thinking, thinking_signature, redacted } => {
+                        // Another model gets a progress update as the text it was to the user.
+                        Content::Thinking { thinking, update: Some(true), .. } if !same_model => Some(Content::text(thinking.clone())),
+                        Content::Thinking { thinking, thinking_signature, redacted, .. } => {
                             if !same_model {
                                 return None;
                             }
@@ -172,8 +174,12 @@ pub fn transform_messages(
                 result.push(message);
             }
             Message::ToolResult(tool_result) => {
-                answered.insert(tool_result.tool_call_id.clone());
-                result.push(message);
+                // Drop orphaned tool results (e.g. after a skipped failed assistant turn or an
+                // interrupted group omission) so providers never see a result with no matching call.
+                if pending_calls.iter().any(|(id, _)| id == &tool_result.tool_call_id) {
+                    answered.insert(tool_result.tool_call_id.clone());
+                    result.push(message);
+                }
             }
             Message::System(_) if !pending_calls.is_empty() => held_system.push(message),
             Message::User(_) => {

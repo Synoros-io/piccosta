@@ -121,6 +121,66 @@ pub(crate) fn append(path: &Path, paragraph: &str) -> Result<Option<Stamp>, Stri
     Ok(stamp(path, Some(&content)).ok())
 }
 
+// A reader gets the bytes and a revision that names those bytes, not an earlier stat. An absent
+// board has its own revision, so a concurrent first append also defeats an editor's old copy.
+fn version(path: &Path) -> Result<(String, String), String> {
+    if !path.try_exists().map_err(|error| error.to_string())? { return Ok((String::new(), "absent".into())); }
+    let text = read(path)?;
+    let revision = crate::attach::anchor_hash(text.as_bytes());
+    Ok((text, revision))
+}
+
+// `scratch` never accepts a board pathname from the caller: use the named session's directory or
+// an unsaved pane's directory, then resolve the project settings on this host. The writer lock is
+// the same one the tools use. Read-only requests don't create an empty Markdown file.
+pub(crate) fn answer(agent_dir: &Path, request: &serde_json::Value) -> Result<serde_json::Value, String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use serde_json::json;
+    let cwd = if request["id"].is_string() || request["file"].is_string() {
+        let session = crate::remote::requested(agent_dir, request)?;
+        PathBuf::from(crate::session::index::header(&session).map_err(|error| error.to_string())?.cwd)
+    } else {
+        let cwd = crate::remote::home_path(request["cwd"].as_str().unwrap_or("~"));
+        cwd.canonicalize().map_err(|error| format!("{}: {error}", cwd.display()))?
+    };
+    if !cwd.is_dir() { return Err("scratchpad requires a project directory".into()); }
+    let path = path(&cwd, agent_dir);
+    let payload = || {
+        let text = if let Some(encoded) = request["text64"].as_str() {
+            String::from_utf8(STANDARD.decode(encoded).map_err(|error| error.to_string())?).map_err(|error| error.to_string())?
+        } else { request["text"].as_str().ok_or("scratchpad request is missing text")?.to_string() };
+        if text.len() > MAX_BYTES { return Err(format!("scratchpad exceeds {MAX_BYTES} bytes")); }
+        Ok(text)
+    };
+    match request["action"].as_str() {
+        Some("append") => { append(&path, &payload()?)?; Ok(json!({"ok": true})) }
+        Some("write") => {
+            let text = payload()?;
+            let _held = lock(&path)?;
+            let (_, revision) = version(&path)?;
+            if request["revision"].as_str() != Some(&revision) {
+                return Err("Scratchpad changed since this edit opened; no text was replaced.".into());
+            }
+            paths::replace(&path, text.as_bytes()).map_err(|error| error.to_string())?;
+            Ok(json!({"ok": true, "said": "Scratchpad saved."}))
+        }
+        Some("read") => {
+            let (text, revision) = { let _held = lock(&path)?; version(&path)? };
+            if request["unchanged"].as_str() == Some(&revision) { return Ok(json!({"unchanged": true})); }
+            let mut board = json!({"path": path, "revision": revision, "text": text});
+            if request["pictures"] == true {
+                let document = crate::costa::scratch::pictured(&path, std::mem::take(&mut board["text"]).as_str().unwrap_or_default().to_string());
+                let images: std::collections::HashMap<_, _> = document.images.into_iter().map(|(name, bytes)| (name, STANDARD.encode(bytes))).collect();
+                board["text"] = json!(document.markdown);
+                board["images"] = json!(images);
+                board["note"] = json!(document.note);
+            }
+            Ok(board)
+        }
+        _ => Err("scratchpad action must be read, append or write".into()),
+    }
+}
+
 // Only this session's scratchpad gets collaborative-write protection. Ordinary source edits keep
 // their existing semantics. Keep the returned lock through the write and snapshot update.
 pub fn guard(absolute: &Path, cwd: &Path, agent_dir: &Path, seen: &SeenFiles) -> Result<Option<File>, String> {

@@ -1,16 +1,11 @@
 // The terminal UI's state, kept so it comes back as it was: what each pane shows, how far it's scrolled
 // and what's typed in it and not sent, their layout, which pane has focus, the sidebar's width
 // and whether it shows, and the sessions open besides, until the user closes them. `piccosta -c` and
-// /restart bring it back.
+// /restart bring it back (the sessions themselves run on in the session host meanwhile).
 //
 // One file per terminal, written when it changes (at each agent scan, so a crash loses a couple
 // of seconds at most) and as piccosta quits. Without a terminal identity, each UI gets its own
 // file, never another UI's. /restart passes its file explicitly, even without a terminal.
-//
-// /restart also leaves a handover for the image it execs: the background jobs still running, by
-// session, the watcher (tools/reaper.rs), and the Claude Code processes waiting for their sessions'
-// next messages (provider/claude). It's named by the process id, which the exec keeps, so only that
-// image reads it, and it reads it once.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -57,32 +52,42 @@ pub struct State {
     #[serde(default)]
     pub pane_sizes: super::PaneSizes,
     pub open: Vec<Kept>,
+    // The machine each project's new sessions and terminals start on, where one was chosen
+    // (remote.rs remote_next_machine): its folder as this machine names it, and the node (empty
+    // for this machine).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub machines: std::collections::BTreeMap<PathBuf, String>,
 }
 
 fn sidebar_width() -> u16 { super::SIDEBAR_WIDTH }
 // Fresh and older snapshots share the grid default; an explicit /layout choice stays saved.
 fn pane_layout() -> super::PaneLayout { super::PaneLayout::Grid }
 
-#[derive(Serialize, Default)]
-pub struct Handover {
-    // The watcher's pipe descriptor and pid (tools/reaper.rs).
-    pub reaper: Option<(i32, u32)>,
-    pub sessions: Vec<(PathBuf, Vec<crate::tools::jobs::HandedJob>)>,
-    pub claude: Vec<crate::provider::claude::Handed>,
-    // As read back: each Claude Code record that couldn't be read but gives its pid and start time,
-    // with its pipes' descriptors when those read too.
-    #[serde(skip)]
-    pub unread: Vec<(u32, u64, Vec<i32>)>,
-}
-
 // A session as it was left: its file (None for a new one never saved, which starts again in its
 // directory), its directory, how far its pane was scrolled, and what was typed and not sent.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Default)]
 pub struct Kept {
     pub session: Option<PathBuf>,
     // Missing means a session, so snapshots from before document panes keep their meaning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scratchpad: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratch_host: Option<String>,
+    // A terminal pane: its node (empty for a local /term shell) and its name there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<(String, String)>,
+    // No kind means /term; a listed terminal keeps its own attach verb on restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_kind: Option<crate::costa::terminals::Kind>,
+    // A terminal pane's node is this machine (copies its program asks for aren't held).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub terminal_here: bool,
+    // A files pane: its node (empty for this machine) and the folder's path there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<(String, String)>,
+    // A session on another node (remote.rs): the node and the session file's path there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<(String, String)>,
     #[serde(default)]
     pub title: String,
     pub cwd: PathBuf,
@@ -134,45 +139,4 @@ impl Saved {
         self.pruned = Some(std::time::Instant::now());
         Ok(())
     }
-}
-
-fn handover_file(agent_dir: &Path) -> PathBuf {
-    agent_dir.join(format!("restart-{}.json", std::process::id()))
-}
-
-pub fn save_handover(agent_dir: &Path, handover: &Handover) -> std::io::Result<()> {
-    std::fs::write(handover_file(agent_dir), serde_json::to_string(handover)?)
-}
-
-// The handover this process's image before left, removed as it's read; empty when there's none.
-// Each part (the watcher, the jobs, each Claude Code) is read on its own, so one a different build
-// wrote leaves the rest to take back. What can't be read is left out and the file is moved aside,
-// kept; the error says what and where.
-pub fn take_handover(agent_dir: &Path) -> (Handover, Option<String>) {
-    let file = handover_file(agent_dir);
-    let mut problems = Vec::new();
-    let value = match std::fs::read_to_string(&file) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return (Handover::default(), None),
-        text => text.map_err(|error| error.to_string()).and_then(|text| serde_json::from_str(&text).map_err(|error| error.to_string())),
-    }.unwrap_or_else(|error| { problems.push(error); serde_json::Map::new() });
-    let mut handover = Handover { reaper: part(&value, "reaper", &mut problems), sessions: part(&value, "sessions", &mut problems), ..Handover::default() };
-    for record in part::<Vec<serde_json::Value>>(&value, "claude", &mut problems) {
-        match crate::provider::claude::Handed::deserialize(&record) {
-            Ok(query) => handover.claude.push(query),
-            Err(error) => { problems.push(format!("claude: {error}")); handover.unread.extend(record["pid"].as_u64().zip(record["start"].as_u64()).map(|(pid, start)| (pid as u32, start, Vec::deserialize(&record["fds"]).unwrap_or_default()))); }
-        }
-    }
-    if problems.is_empty() {
-        let _ = std::fs::remove_file(file);
-        return (handover, None);
-    }
-    let aside = file.with_extension(format!("unreadable-{}.json", crate::clock::now_ms()));
-    let kept = std::fs::rename(&file, &aside).map_or_else(|error| format!("still at {} ({error})", file.display()), |()| format!("kept at {}", aside.display()));
-    (handover, Some(format!("{}; the file is {kept}", problems.join("; "))))
-}
-
-// One part of a handover: its default when there's none, else what's there, or the default with
-// the problem noted.
-fn part<T: serde::de::DeserializeOwned + Default>(value: &serde_json::Map<String, serde_json::Value>, name: &str, problems: &mut Vec<String>) -> T {
-    value.get(name).map_or(Ok(T::default()), T::deserialize).unwrap_or_else(|error| { problems.push(format!("{name}: {error}")); T::default() })
 }

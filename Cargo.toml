@@ -3,7 +3,12 @@
 
 [workspace]
 resolver = "2"
-members = ["piccosta", "plugins/computer", "lfm"]
+members = ["piccosta", "plugins/computer", "vendor/option-ext"]
+default-members = ["piccosta", "plugins/computer"]
+
+[patch.crates-io]
+# Keep the Linux font stack's public Option adapters without the MPL implementation.
+option-ext = { path = "vendor/option-ext" }
 
 [workspace.package]
 edition = "2024"
@@ -17,9 +22,10 @@ serde = { version = "1", features = ["derive"] }
 # writes them. Session lines, prompt sections and tool schemas all depend on key order.
 serde_json = { version = "1", features = ["preserve_order"] }
 indexmap = { version = "2", features = ["serde"] }
-# Session ids are UUIDv7 (time-ordered) and entry ids come from random v4 UUIDs, as in pi.
-uuid = { version = "1", features = ["v4", "v7"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "process", "fs", "io-util", "signal", "net"] }
+# Session ids are UUIDv7 (time-ordered) and entry ids come from random v4 UUIDs, as in pi; serde
+# for the attach cursor's runtime epoch (runtime.rs Cursor), which piccosta alone must build with.
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "process", "fs", "io-util", "io-std", "signal", "net"] }
 # rustls with the system's certificate store; no OpenSSL to link against.
 reqwest = { version = "0.13", features = ["json", "stream"] }
 base64 = "0.22"
@@ -65,6 +71,9 @@ ratatui = "0.30"
 crossterm = { version = "0.29", features = ["event-stream"] }
 pulldown-cmark = { version = "0.13", default-features = false }
 unicode-width = "0.2"
+# A terminal pane's screen: the grid a program draws through escape sequences (MIT; the same crate
+# costa-fabric's own terminal view used).
+vt100 = "0.16"
 # TeX: RaTeX typesets a formula (KaTeX's layout, fonts embedded) into a PNG for terminals that
 # show images; term-maths draws it as Unicode text for those that don't.
 ratex-parser = "0.1.15"
@@ -72,34 +81,6 @@ ratex-layout = "0.1.15"
 ratex-types = "0.1.15"
 ratex-render = { version = "0.1.15", features = ["embed-fonts"] }
 term-maths = "1"
-# LFM's CPU matrix kernels and optional headless GPU backend.
-rayon = "1"
-matrixmultiply = "0.3"
-wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "wgsl", "vulkan", "metal", "dx12"] }
-bytemuck = "1"
-
-# Arithmetic and dispatch bookkeeping must run optimized even in an everyday debug build.
-# These packages belong to lfm alone; piccosta's existing dependency profiles stay unchanged.
-[profile.dev.package.lfm]
-opt-level = 3
-debug-assertions = false
-overflow-checks = false
-[profile.dev.package.matrixmultiply]
-opt-level = 3
-[profile.dev.package.wgpu]
-opt-level = 3
-[profile.dev.package.wgpu-core]
-opt-level = 3
-[profile.dev.package.wgpu-hal]
-opt-level = 3
-[profile.dev.package.wgpu-types]
-opt-level = 3
-[profile.dev.package.naga]
-opt-level = 3
-[profile.dev.package.ash]
-opt-level = 3
-[profile.dev.package.gpu-allocator]
-opt-level = 3
 
 # The everyday build (`cargo build --release`), made to rebuild quickly: piccosta is one large crate,
 # and thin LTO with one codegen unit spent about two minutes on every change. What it runs is

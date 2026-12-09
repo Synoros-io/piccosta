@@ -24,7 +24,8 @@ use serde_json::{Map, Value};
 pub fn validate(tool_name: &str, schema: &Value, arguments: &Map<String, Value>) -> Result<Map<String, Value>, String> {
     let mut value = Value::Object(arguments.clone());
     strip_optional_nulls(&mut value, schema);
-    let value = convert(value, schema);
+    // The listener should hear only text the model actually supplied, not a coerced value.
+    let value = if tool_name == super::say::NAME { value } else { convert(value, schema) };
     let mut errors = Vec::new();
     check(&value, schema, &mut Vec::new(), &mut errors);
     if errors.is_empty() {

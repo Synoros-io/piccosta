@@ -36,12 +36,15 @@ pub struct Host {
     pub append_prompt: Option<String>,
     // --yolo: no approvals, whatever the frontend asks for.
     pub yolo: bool,
+    // The session host opened this session for an agent's command (service.rs who_asks), not the
+    // person: the same as this process having been started by one (manager::started_by_agent).
+    pub agent_caller: bool,
 }
 
 // The models a session works with besides its own (provider/id, in the order they speak after
-// it), and how. A pair answers back and forth in the one chat until a model says it's done or the
-// round limit, then the user speaks; a trio is the session's model answering, the other checking
-// that once, then the user.
+// it), and how. A pair answers back and forth in the one chat until every model says it's done or
+// the round limit, then the user speaks; a trio is the session's model answering, the other
+// checking that once, then the user.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Team {
     pub models: Vec<String>,
@@ -54,12 +57,16 @@ pub const PAIR_TYPE: &str = "piccosta-pair";
 // The session entry that records the team, so a reopened session still works with it.
 pub const PAIR_SETTING: &str = "piccosta-pair-partner";
 // How many rounds (every model speaking once) a pair goes before it's the user's turn without
-// either saying it's done; `pairRounds` in settings changes it. Three is a guess, not measured:
-// it lets each model answer the other's corrections twice, and each turn rereads the whole chat.
-const PAIR_ROUNDS: u64 = 3;
+// the models agreeing it's done; `pairRounds` in settings changes it. Jack: a pair
+// "runs them until they reach a goal", so this is only a bound on two models that never agree,
+// not how long a pair is meant to last. Ten is a guess, not measured; it was three until
+// 2026-11-20, which with the old one-sided done line ended pairs after a turn or two.
+const PAIR_ROUNDS: u64 = 10;
 // What a model in a pair ends its reply with, alone on the last line, when the work is done and it
 // has nothing to add. A line of its own is easy to ask for and to find, unlike a phrase in prose;
-// the brackets keep a plain closing "Done." from ending it by accident.
+// the brackets keep a plain closing "Done." from ending it by accident. One model's done line
+// doesn't end the pair: the other answers it first, and the pair ends when they all have said it,
+// one after the other.
 const DONE_LINE: &str = "[done]";
 
 // The team a session last recorded (none when it works alone). Recordings before pairs answered
@@ -97,7 +104,7 @@ fn team_note(team: &Team, speakers: &[String], turn: usize, rounds: u64, last: b
     let others: Vec<&str> = speakers.iter().map(String::as_str).filter(|other| other != speaker).collect();
     let next = if last { "the user" } else { &speakers[(turn + 1) % speakers.len()] };
     let (kind, how, check) = if team.pair {
-        let how = format!("You take turns in this chat, back and forth, without waiting for the user. When the work is done and you have nothing to add, end your reply with a line that says only {DONE_LINE}; that, or {rounds} rounds each, hands it back to the user.");
+        let how = format!("You take turns in this chat, back and forth, without waiting for the user. When the work is done and you have nothing to add, end your reply with a line that says only {DONE_LINE}. It goes back to the user once each of you has ended a reply that way, one after the other, or after {rounds} rounds each; if the other ends with {DONE_LINE} and you don't agree, carry on with the work and leave the line out.");
         ("pair", how, "Respond to it: check it against what the user asked, fix what is wrong, finish or build on what was left, and say plainly what you changed.")
     } else {
         ("trio", "One of you answers the user, the other checks that answer, then the user speaks.".to_string(), "Check the work against what the user asked: verify what it claims, fix what is wrong, finish what was left undone, and say plainly what you changed, or that it holds up.")
@@ -108,14 +115,26 @@ fn team_note(team: &Team, speakers: &[String], turn: usize, rounds: u64, last: b
     };
     let text = format!("{speaker}: you're in a {kind} with {}, and the user reads you all. {how} {task} Then stop; {next} speaks next.", others.join(" and "));
     let details = serde_json::json!({ "mode": kind, "speaker": speaker, "after": previous });
-    crate::message::CustomMessage { custom_type: PAIR_TYPE.into(), origin: crate::message::InputOrigin::Harness { name: PAIR_TYPE.into() }, content: crate::message::TextOrBlocks::Text(text), display: true, details: Some(details), timestamp: crate::clock::now_ms() }
+    crate::message::CustomMessage { custom_type: PAIR_TYPE.into(), origin: crate::message::InputOrigin::Harness { name: PAIR_TYPE.into() }, content: crate::message::TextOrBlocks::Text(text), display: true, details: Some(details), timestamp: crate::clock::now_ms(), steer_id: None }
+}
+
+// Whether a reply's last line is the done line, give or take markdown around it.
+fn ends_done(reply: &crate::message::AssistantMessage) -> bool {
+    let text: String = reply.content.iter().filter_map(|block| if let crate::message::Content::Text { text, .. } = block { Some(text.as_str()) } else { None }).collect();
+    let last_line = text.lines().rev().map(|line| line.trim_matches(|character: char| character.is_whitespace() || "*_`.".contains(character))).find(|line| !line.is_empty());
+    last_line.is_some_and(|line| line.eq_ignore_ascii_case(DONE_LINE))
 }
 
 // Whether an exchange stops before the next turn: the last reply failed or was stopped, or (in a
-// pair, once the first answer has been answered) its last line is the done line, give or take
-// markdown around it.
-fn exchange_over(session: &Session, done_counts: bool) -> bool {
-    let last_reply = session.path_to_leaf().into_iter().rev().find_map(|entry| match entry {
+// pair of `pair_of` models) each model's latest reply in this exchange ends with the done line.
+// One model saying it's done isn't enough: on 2026-11-20 a checker's done line ended a pair
+// before the first model had read what the checker changed.
+//
+// Input: the session, and for a pair how many models speak in it (None for a trio).
+// Assumes each turn of an exchange opens with a pair note, the first one with no `after`.
+fn exchange_over(session: &Session, pair_of: Option<usize>) -> bool {
+    let path = session.path_to_leaf();
+    let last_reply = path.iter().rev().find_map(|entry| match entry {
         session::SessionEntry::Message { message: AgentMessage::Assistant(reply), .. } => Some(reply),
         _ => None,
     });
@@ -123,9 +142,30 @@ fn exchange_over(session: &Session, done_counts: bool) -> bool {
     if matches!(reply.stop_reason, crate::message::StopReason::Error | crate::message::StopReason::Aborted) {
         return true;
     }
-    let text: String = reply.content.iter().filter_map(|block| if let crate::message::Content::Text { text, .. } = block { Some(text.as_str()) } else { None }).collect();
-    let last_line = text.lines().rev().map(|line| line.trim_matches(|character: char| character.is_whitespace() || "*_`.".contains(character))).find(|line| !line.is_empty());
-    done_counts && last_line.is_some_and(|line| line.eq_ignore_ascii_case(DONE_LINE))
+    let Some(models) = pair_of else { return false };
+    // Walk back turn by turn. A turn's closing reply is the last assistant message after its
+    // note (the ones before it in the turn stopped to call tools), so going backwards it's the
+    // first one met before the note.
+    let mut closing_replies = 0;
+    let mut turn_has_reply = false;
+    for entry in path.iter().rev() {
+        match entry {
+            session::SessionEntry::Message { message: AgentMessage::Assistant(reply), .. } if !turn_has_reply => {
+                if !ends_done(reply) { return false; }
+                turn_has_reply = true;
+                closing_replies += 1;
+                if closing_replies == models { return true; }
+            }
+            session::SessionEntry::CustomMessage { custom_type, details, .. } if custom_type == PAIR_TYPE => {
+                // The note without `after` opened this exchange; replies before it belong to an
+                // earlier one and say nothing about this work.
+                if details.as_ref().and_then(|details| details.get("after")).is_none_or(Value::is_null) { return false; }
+                turn_has_reply = false;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 // A session file as a list shows it.
@@ -151,8 +191,6 @@ pub(crate) struct Prepared {
 impl Prepared {
     pub fn finish(self, emit: EventSink) -> Result<(Agent, Arc<ToolShared>), String> {
         let shared = self.config.tool_shared.clone();
-        let settings = crate::config::Settings::load(&crate::config::agent_dir(), Some(&self.config.cwd));
-        let emit = crate::voice::speaking(&settings, &self.session, shared.jobs.closed.clone(), emit);
         let mut agent = Agent::new(self.session, self.config, emit).map_err(|error| format!("could not write the session: {error}"))?;
         agent.pending_plugins = self.plugins;
         Ok((agent, shared))
@@ -169,7 +207,8 @@ impl Host {
         let agent_dir = config::agent_dir();
         let settings = config::Settings::load(&agent_dir, Some(&cwd));
         let session_dir = session::default_session_dir(&agent_dir, &cwd);
-        Host { cwd, agent_dir, settings, session_dir, context_files: true, tools: true, tool_names: None, exclude_tools: Vec::new(), append_prompt: None, yolo: false }
+        let yolo = settings.get("yolo").and_then(serde_json::Value::as_bool).unwrap_or(false);
+        Host { cwd, agent_dir, settings, session_dir, context_files: true, tools: true, tool_names: None, exclude_tools: Vec::new(), append_prompt: None, yolo, agent_caller: false }
     }
 
     // The host as a command line sets it up: --no-context-files, --no-tools, --tools,
@@ -185,7 +224,7 @@ impl Host {
         let session_dir = args.session_dir.as_ref().map(PathBuf::from).unwrap_or(host.session_dir);
         let read = |input: &String| std::fs::read_to_string(input).map(|text| text.trim_start_matches('\u{feff}').to_string()).unwrap_or_else(|_| input.clone());
         let append_prompt = (!args.append_prompt.is_empty()).then(|| args.append_prompt.iter().map(read).collect::<Vec<_>>().join("\n\n"));
-        Host { context_files: !args.no_context_files, tools: !args.no_tools, tool_names: args.tools.clone(), exclude_tools: args.exclude_tools.clone(), append_prompt, session_dir, yolo: args.yolo, ..host }
+        Host { context_files: !args.no_context_files, tools: !args.no_tools, tool_names: args.tools.clone(), exclude_tools: args.exclude_tools.clone(), append_prompt, session_dir, yolo: args.yolo || host.yolo, ..host }
     }
 
     pub fn registry(&self) -> Result<ModelRegistry, String> {
@@ -252,8 +291,12 @@ impl Host {
             source.branch(leaf.as_deref(), &self.session_dir).map_err(|error| error.to_string())?
         } else {
             let named = args.session.iter().chain(args.resume.iter().filter(|name| !name.is_empty())).next();
-            let path = named.map(|name| self.find_session(name)).transpose()?;
-            self.session(path.as_deref(), args.continue_recent, true)?
+            if let Some(path) = named.map(|name| self.find_session(name)).transpose()? {
+                let parent = std::env::var_os(tools::subagent::CHILD_ENV).and_then(|_| std::env::var(tools::subagent::PARENT_FILE_ENV).ok());
+                Session::open_with_parent(&path, &self.cwd, parent).map_err(|error| error.to_string())?
+            } else {
+                self.session(None, args.continue_recent, true)?
+            }
         };
         // The kind must be recorded before tools and prompt are built, in every frontend.
         let child = std::env::var(tools::subagent::CHILD_ENV).ok().filter(|_| session.entries().is_empty());
@@ -289,33 +332,32 @@ impl Host {
         Err(format!("No session matches \"{wanted}\" (an id, the start of one, or a name)"))
     }
 
-    // The model's tools: the built-in ones, the subagent tool (not in a subagent, which can't hand
-    // its task on; in a manager's lane, with the jobs its manager granted) and, for a manager (`role`, in `cwd`), its own; cut to --tools when given.
+    // The model's tools: the built-in ones and, but in a subagent (which can't hand its task on),
+    // the subagent tool (in a lane, with the jobs the session that started it granted), `sessions`
+    // and `ledger` (manager.rs tools); cut to --tools when given.
     // A session that can hand work on leaves the tools a kind of work owns to that kind's job, so
-    // searching (say) runs on the scale's search models; a manager keeps them all, and so does a
-    // subagent, which has no one to hand them to. --tools naming one keeps it. A session started
-    // for a kind of work (a subagent's job among them) gets exactly the tools its kind lists, owned
-    // or not, else all of them; and none that write when it's read-only, since edit and write run
-    // here, outside its commands' sandbox (work). --exclude-tools still takes any away.
+    // searching (say) runs on the scale's search models; a subagent keeps them all, since it has no
+    // one to hand them to. --tools naming one keeps it. A session started for a kind of work (a
+    // subagent's job among them) gets exactly the tools its kind lists, owned or not, else all of
+    // them. A read-only kind can't edit or write outside its commands' sandbox, or use `sessions`
+    // to start work outside it. --exclude-tools still takes any away.
     fn tool_list(&self, session: &Session, plugins: Option<Vec<Arc<dyn tools::Tool>>>) -> Result<Vec<Arc<dyn tools::Tool>>, String> {
-        let (cwd, role) = (Path::new(&session.header().cwd), crate::manager::role(session));
+        let cwd = Path::new(&session.header().cwd);
         let (work_tools, work_read_only) = self.work(session);
         if !self.tools {
             return Ok(Vec::new());
         }
         let mut list = tools::builtin();
+        let child = std::env::var_os(tools::subagent::CHILD_ENV).is_some();
+        if child { list.retain(|tool| tool.name() != tools::say::NAME); }
         let granted = crate::manager::granted(session);
-        let subagents = std::env::var_os(tools::subagent::CHILD_ENV).is_none().then(|| tools::subagent::SubagentTool::load(&self.agent_dir, granted.as_deref())).flatten();
-        let owned: Vec<String> = match (&subagents, role, crate::manager::work(session)) {
-            (Some(_), None, None) => crate::scale::owned(&self.agent_dir).into_iter().filter(|(_, kind)| granted.as_ref().is_none_or(|jobs| jobs.contains(kind))).map(|(tool, _)| tool).collect(),
+        let subagents = (!child).then(|| tools::subagent::SubagentTool::load(&self.agent_dir, granted.as_deref())).flatten();
+        let owned: Vec<String> = match (&subagents, crate::manager::work(session)) {
+            (Some(_), None) => crate::scale::owned(&self.agent_dir).into_iter().filter(|(_, kind)| granted.as_ref().is_none_or(|jobs| jobs.contains(kind))).map(|(tool, _)| tool).collect(),
             _ => Vec::new(),
         };
         list.extend(subagents.map(|tool| Arc::new(tool) as Arc<dyn tools::Tool>));
-        // A manager's own tools and the subagent tool stay whatever its kind lists.
-        let own = role.map(|role| crate::manager::tools(&self.agent_dir, &self.settings, role, cwd)).unwrap_or_default();
-        // A lane granted subagents keeps the tool whatever its kind lists.
-        let own_names: Vec<String> = own.iter().map(|tool| tool.name().to_string()).chain((role.is_some() || granted.is_some()).then(|| tools::subagent::NAME.to_string())).collect();
-        list.extend(own);
+        if !child { list.extend(crate::manager::tools(&self.agent_dir, &self.settings, cwd)); }
         let Some(plugins) = plugins else { return Ok(list) };
         list.extend(plugins);
         for name in self.tool_names.iter().flatten().chain(&self.exclude_tools) {
@@ -326,12 +368,14 @@ impl Host {
         }
         let named = |tool: &Arc<dyn tools::Tool>| self.tool_names.as_ref().is_some_and(|names| names.iter().any(|name| name == tool.name()));
         let wanted = |tool: &Arc<dyn tools::Tool>| match &work_tools {
-            // A kind's list, narrowed further by an explicit --tools.
-            Some(names) => (tool.name() == "checkin" || names.iter().any(|name| name == tool.name()) || own_names.iter().any(|name| name == tool.name())) && (self.tool_names.is_none() || named(tool)),
+            // A kind's list keeps checkin and explicitly granted subagents, and --tools can
+            // narrow it further.
+            Some(names) => (tool.name() == "checkin" || (granted.is_some() && tool.name() == tools::subagent::NAME) || names.iter().any(|name| name == tool.name())) && (self.tool_names.is_none() || named(tool)),
             None => (self.tool_names.is_none() && !owned.iter().any(|name| name == tool.name())) || named(tool),
         };
-        let writes = |tool: &Arc<dyn tools::Tool>| work_read_only && matches!(tool.name(), "edit" | "write");
-        Ok(list.into_iter().filter(|tool| wanted(tool) && !writes(tool) && !self.exclude_tools.iter().any(|name| name == tool.name())).collect())
+        let outside_sandbox = |tool: &Arc<dyn tools::Tool>| work_read_only && matches!(tool.name(), "edit" | "write" | "sessions");
+        let editable_context = self.settings.context().editable;
+        Ok(list.into_iter().filter(|tool| wanted(tool) && !outside_sandbox(tool) && (editable_context || tool.name() != tools::context::NAME) && !self.exclude_tools.iter().any(|name| name == tool.name())).collect())
     }
 
     // The kind of work a session was started for (the sessions tool's `use`, manager.rs work): its
@@ -344,20 +388,18 @@ impl Host {
         (Some(tools).filter(|tools| !tools.is_empty()), entry.get("readOnly").and_then(Value::as_bool) == Some(true))
     }
 
-    // The prompt sections for a model (its constitution can differ by model), with a manager's
-    // part when the session is one. The instructions the session holds stand in when a context
-    // file can't be read (prompt::sections).
-    pub fn sections(&self, model: &Model, session: &Session, tool_list: &[Arc<dyn tools::Tool>]) -> Result<IndexMap<String, String>, String> {
-        let (cwd, role) = (Path::new(&session.header().cwd), crate::manager::role(session));
+    // The prompt sections for a model (its constitution can differ by model). The instructions the
+    // session holds stand in when a context file can't be read (prompt::sections).
+    pub fn sections(&self, model: &Model, session: &Session, tool_list: &[Arc<dyn tools::Tool>], shared: &ToolShared) -> Result<IndexMap<String, String>, String> {
+        let cwd = Path::new(&session.header().cwd);
         let messages = crate::message::to_model_messages(&session.context().messages, session.header().notice_token.as_deref());
         let held_context = crate::provider::transcript::current_system_message(&messages).and_then(|system| system.sections?.shift_remove("project_context")?);
         let constitution = prompt::constitution(&model.name, self.settings.get("constitution"))?;
         let (custom_prompt, discovered_append) = prompt::custom_prompts(&self.agent_dir);
         let append_prompt = self.append_prompt.clone().or(discovered_append);
-        let manager = role.map(|role| crate::manager::prompt(role, cwd));
-        let append_prompt = if manager.is_some() { Some([manager, append_prompt].into_iter().flatten().collect::<Vec<_>>().join("\n\n")) } else { append_prompt };
         self.external_policy(model, session)?;
-        let mut sections = prompt::sections(&prompt::PromptInputs { cwd, agent_dir: &self.agent_dir, tools: tool_list, external_tools: model.api == crate::provider::acp_client::API, custom_prompt, append_prompt, constitution, context_files: self.context_files, held_context });
+        let external = crate::provider::is_external_agent(&model.api).then(|| tools::for_mcp(tool_list, &self.settings, model, shared));
+        let mut sections = prompt::sections(&prompt::PromptInputs { cwd, agent_dir: &self.agent_dir, tools: external.as_deref().unwrap_or(tool_list), external_tools: external.is_some(), custom_prompt, append_prompt, constitution, context_files: self.context_files, held_context });
         // Tokenless legacy sessions keep their old leading prompt and use plain notice attribution.
         if let Some(token) = &session.header().notice_token { sections.insert("notice_provenance".into(), crate::message::notice_rule(token)); }
         Ok(sections)
@@ -366,12 +408,12 @@ impl Host {
     // An outside agent's tools cannot be narrowed by our executor. Refuse rather than promise
     // that --no-tools or a read-only lane constrains a process which runs its own commands.
     fn external_policy(&self, model: &Model, session: &Session) -> Result<(), String> {
-        if model.api != crate::provider::acp_client::API { return Ok(()); }
+        if !crate::provider::is_external_agent(&model.api) { return Ok(()); }
         if !self.tools || self.tool_names.is_some() || !self.exclude_tools.is_empty() || self.work(session).0.is_some() || self.work(session).1 {
             return Err("ACP agents own their tools; piccosta tool restrictions and read-only settings cannot constrain them.".into());
         }
-        if model.interactive_only && (crate::manager::role(session).is_some() || crate::manager::work(session).is_some() || std::env::var_os(tools::subagent::CHILD_ENV).is_some() || crate::manager::started_by_agent()) {
-            return Err("This provider permits user-picked interactive sessions only (interactiveOnly in models.json); no managers, lanes, scale or subagents.".into());
+        if model.interactive_only && (crate::manager::work(session).is_some() || std::env::var_os(tools::subagent::CHILD_ENV).is_some() || crate::manager::started_by_agent() || self.agent_caller) {
+            return Err("This provider permits user-picked interactive sessions only (interactiveOnly in models.json); no lanes, scale or subagents.".into());
         }
         Ok(())
     }
@@ -439,31 +481,22 @@ impl Host {
         let ran = (has_thinking && same_model).then(|| resumed.thinking_level.clone());
         let thinking_level = thinking.map(str::to_string).or(set).or(ran).or_else(|| self.remembered_thinking_level(&model)).unwrap_or_else(|| self.settings.default_thinking_level());
         let cwd = PathBuf::from(&session.header().cwd);
-        let role = crate::manager::role(&session);
-        // Managers are the user's: an agent's command (a test, a lane) doesn't run one in the
-        // user's own agent dir, whether by `piccosta assistant`, a print run or the terminal UI.
-        // A scratch agent dir (PICCOSTA_AGENT_DIR) is for testing them.
-        if role.is_some() {
-            crate::manager::users_only()?;
-        }
         let base = self.tool_list(&session, None)?;
         let pending_plugins = self.tools.then(|| tools::plugin::discover(&self.agent_dir, &cwd, crate::manager::work(&session), self.work(&session).1, base.clone())).flatten().map(tools::plugin::Discovery);
-        let tool_list = if pending_plugins.is_some() { base } else { self.tool_list(&session, Some(Vec::new()))? };
-        let sections = self.sections(&model, &session, &tool_list)?;
-
         let (notice_sender, notices) = tokio::sync::mpsc::unbounded_channel();
         let credentials = auth::CredentialPaths::from_environment(&self.agent_dir);
         let mut tool_shared = ToolShared::new(&self.settings, &self.agent_dir, notice_sender, &registry, credentials.clone());
-        // A manager's commands get its own shorter default, unless the environment sets one.
-        if role.is_some() && std::env::var_os(crate::tools::jobs::SOFT_LIMIT_ENV).is_none() {
-            tool_shared.jobs.soft_limit = crate::manager::SOFT_LIMIT;
-        }
         tool_shared.read_only |= self.work(&session).1;
         let tool_shared = Arc::new(tool_shared);
+        let tool_list = if pending_plugins.is_some() { base } else { self.tool_list(&session, Some(Vec::new()))? };
+        let allow_python = self.tool_names.as_ref().is_none_or(|names| names.iter().any(|n| n == tools::python::NAME))
+            && !self.exclude_tools.iter().any(|n| n == tools::python::NAME);
+        let tool_list = if allow_python { tools::python::bind(tool_list, &self.settings, &model, &tool_shared) } else { tool_list };
+        let sections = self.sections(&model, &session, &tool_list, &tool_shared)?;
         // A reopened session's stored web results, so its responseIds still page.
         tool_shared.web.store.restore(session.path_to_leaf());
         let compaction = self.settings.compaction(&model.provider, &model.id);
-        let manager_home = role.map(|role| crate::manager::home_for(&self.agent_dir, role, &cwd));
+        let ledger_home = crate::manager::project_home(&self.agent_dir, &cwd);
         let config = AgentConfig {
             model,
             registry,
@@ -477,6 +510,7 @@ impl Host {
             recent_ledger: self.settings.recent_ledger(),
             retry: self.settings.retry(false),
             compaction,
+            context: self.settings.context(),
             transport: self.settings.transport(),
             notices,
             interaction: None,
@@ -484,7 +518,7 @@ impl Host {
             elicitation: false,
             yolo: self.yolo,
             hold_for_jobs,
-            manager_home,
+            ledger_home,
             claim,
         };
         Ok(Prepared { session, config, plugins: pending_plugins })
@@ -495,8 +529,11 @@ impl Host {
     pub async fn ready(&self, agent: &mut Agent) -> Result<(), String> {
         if let Some(mut pending) = agent.pending_plugins.take() {
             let plugins = (&mut pending.0).await.map_err(|e| format!("Plugin discovery: {e}"))?;
-            let tools = self.tool_list(&agent.session, Some(plugins))?;
-            let sections = self.sections(agent.model(), &agent.session, &tools)?;
+            let allow_python = self.tool_names.as_ref().is_none_or(|names| names.iter().any(|n| n == tools::python::NAME))
+                && !self.exclude_tools.iter().any(|n| n == tools::python::NAME);
+            let raw_tools = self.tool_list(&agent.session, Some(plugins))?;
+            let tools = if allow_python { tools::python::bind(raw_tools, &self.settings, agent.model(), agent.tool_shared()) } else { raw_tools };
+            let sections = self.sections(agent.model(), &agent.session, &tools, agent.tool_shared())?;
             agent.install_tools(tools, sections);
         }
         Ok(())
@@ -530,16 +567,32 @@ impl Host {
         let written = |result: std::io::Result<()>| result.map_err(|error| format!("could not write the session: {error}"));
         let registry = self.registry()?;
         let model = registry.resolve(name)?.clone();
-        let sections = self.sections(&model, &agent.session, agent.tools())?;
+        // The python tool's mode is the new model's (tools/python.rs).
+        let allow_python = self.tool_names.as_ref().is_none_or(|names| names.iter().any(|n| n == tools::python::NAME))
+            && !self.exclude_tools.iter().any(|n| n == tools::python::NAME);
+        let raw_tools = agent.tool_shared().python.unbound();
+        let tools = if allow_python { tools::python::bind(raw_tools, &self.settings, &model, agent.tool_shared()) } else { raw_tools };
+        let has_say = tools.iter().any(|tool| tool.name() == tools::say::NAME);
+        let interactive_only = model.interactive_only;
+        let sections = self.sections(&model, &agent.session, &tools, agent.tool_shared())?;
+        agent.install_tools(tools, sections.clone());
         let compaction = self.settings.compaction(&model.provider, &model.id);
         let level = self.remembered_thinking_level(&model).unwrap_or_else(|| agent.thinking_level().to_string());
         written(agent.set_model(model, registry, sections, compaction))?;
+        if (interactive_only || !has_say) && agent.session.file().is_some_and(|file| crate::voice::hang_up(&self.agent_dir, file)) {
+            let reason = if interactive_only {
+                "Voice call ended: interactiveOnly models cannot run voice calls."
+            } else {
+                "Voice call ended: the selected model/session configuration has no say tool."
+            };
+            agent.record_custom(crate::voice::HANGUP_NOTICE, serde_json::json!({"text": reason}))?;
+        }
         written(agent.set_thinking_level(&level))
     }
 
     // Answer the user's message, with the session's team when it has one. Alone it's one run. In
     // a trio the session model answers, then each other model checks once. In a pair they take
-    // turns until one ends its reply with the done line, or the round limit. Each turn is the
+    // turns until each has ended a reply with the done line, one after the other, or the round limit. Each turn is the
     // speaker's model on the session for one run, opened by its note; the session model takes it
     // back for the user's next message. A failed or stopped turn ends the exchange.
     pub async fn answer(&self, agent: &mut Agent, team: &Team, message: crate::message::UserMessage) -> Result<(), String> {
@@ -564,7 +617,7 @@ impl Host {
         agent.prompt(message).await?;
         let mut result = Ok(());
         for turn in 1..turns {
-            if agent.aborted() || exchange_over(&agent.session, team.pair && turn > 1) {
+            if agent.aborted() || exchange_over(&agent.session, team.pair.then_some(speakers.len())) {
                 break;
             }
             result = self.switch_model(agent, &speakers[turn % speakers.len()]);

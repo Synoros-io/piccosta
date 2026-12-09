@@ -1,12 +1,10 @@
-// Disk work for the TUI's one asker thread. A followed tree never crosses to the UI; only
-// prepared transcript changes do. Slot tickets expire on replacement, not on focus or typing.
+// Each attached session's view, from what its host sends (attach/view.rs): its messages as the
+// window draws them, and the session's state around them.
 use super::{render, Slot};
-use crate::{host::Host, message::AgentMessage, session::{Follower, Session}};
+use crate::message::AgentMessage;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Weak};
-use std::time::SystemTime;
+use std::collections::HashMap;
+use std::path::PathBuf;
 
 #[derive(Default)]
 pub(super) struct Transcript {
@@ -36,11 +34,7 @@ impl Transcript {
                 self.cost.add(usage, &reply.provider);
             }
             AgentMessage::ToolResult(result) => {
-                self.tools.insert(result.tool_call_id.clone(), render::ToolView {
-                    text: crate::message::TextOrBlocks::Blocks(result.content.clone()).text(),
-                    diff: result.details.as_ref().and_then(|details| details.get("diff")).and_then(Value::as_str).map(str::to_string),
-                    is_error: result.is_error, running: false,
-                });
+                self.tools.insert(result.tool_call_id.clone(), render::ToolView::counted(result.details.as_ref(), result.is_error, false));
                 self.touch(&result.tool_call_id);
             }
             _ => {}
@@ -71,40 +65,46 @@ impl Transcript {
     }
 }
 
+// How a view frame changes what a slot holds (attach/view.rs Mode).
+#[derive(PartialEq)]
+enum Mode { Replace, Add, Prepend }
+
 pub(super) struct Followed {
     title: String,
     id: String,
     cwd: PathBuf,
     model: String,
     thinking: String,
-    context_window: u64,
-    fast: bool,
-    role: Option<crate::manager::Role>,
+    // The model's window and whether it runs fast, as its host said; None when it didn't.
+    context_window: Option<u64>,
+    fast: Option<bool>,
     team: crate::host::Team,
+    // Messages in its file waiting for a run to take them (session queued): shown above the editor.
+    queued: Vec<String>,
+    // Whether there's more before what the slot has, and where: what an ask for older says it's
+    // asking from, so each place is asked once.
+    older: Option<u64>,
     pub transcript: Transcript,
-    pub replace: bool,
+    mode: Mode,
 }
 
 impl Followed {
-    fn metadata(host: &Host, session: &Session, transcript: Transcript, replace: bool) -> Self {
-        let (model, thinking) = session.state();
-        let model = model.map_or(String::new(), |(provider, id)| format!("{provider}/{id}"));
-        let found = host.registry().ok().and_then(|registry| registry.resolve(&model).ok().map(|found| (found.context_window, crate::agent::service_tier(session, found))));
-        Self {
-            title: crate::manager::title(&host.agent_dir, session), id: session.id().to_string(), cwd: session.header().cwd.clone().into(), model, thinking,
-            context_window: found.as_ref().map_or(0, |found| found.0), fast: found.and_then(|found| found.1).as_deref() == Some(crate::provider::FAST_TIER),
-            role: crate::manager::role(session), team: crate::host::team(session), transcript, replace,
-        }
-    }
-
-    pub fn replacement(host: &Host, session: &Session) -> Self {
-        let projection = session.projection();
-        let branch = session.path_to_leaf();
-        let tokens = crate::compaction::estimate_projected_context_tokens(&projection, &branch).tokens;
-        let mut transcript = Transcript::from_messages(projection.into_iter().flat_map(|entry| entry.messages));
-        for entry in branch { transcript.account(entry); }
-        transcript.context_tokens = tokens;
-        Self::metadata(host, session, transcript, true)
+    // A view frame from the session's host. Output: Err when it isn't one.
+    pub fn from_wire(mut view: Value) -> Result<Self, String> {
+        let messages: Vec<AgentMessage> = serde_json::from_value(view["messages"].take()).map_err(|error| format!("its view was something else: {error}"))?;
+        let mut transcript = Transcript::from_messages(messages);
+        transcript.context_tokens = view["contextTokens"].as_u64().unwrap_or(0);
+        transcript.cost = serde_json::from_value(view["cost"].take()).unwrap_or_default();
+        let text = |key: &str| view[key].as_str().unwrap_or_default().to_string();
+        Ok(Self {
+            title: text("title"), id: text("id"), cwd: text("cwd").into(), model: text("model"), thinking: text("thinking"),
+            context_window: view["contextWindow"].as_u64(), fast: view["fast"].as_bool(),
+            team: serde_json::from_value(view["team"].take()).unwrap_or_default(),
+            queued: serde_json::from_value(view["queued"].take()).unwrap_or_default(),
+            older: view["older"].as_u64(),
+            mode: match view["mode"].as_str() { Some("add") => Mode::Add, Some("prepend") => Mode::Prepend, _ => Mode::Replace },
+            transcript,
+        })
     }
 
     // Output: the retired transcript, to dispose of back on the worker. Applying a replacement
@@ -115,149 +115,31 @@ impl Followed {
         slot.cwd = self.cwd;
         slot.model = self.model;
         slot.thinking = self.thinking;
-        slot.context_window = self.context_window;
-        slot.fast = self.fast;
-        slot.manager = self.role.is_some();
-        slot.advisor = self.role == Some(crate::manager::Role::Advisor);
+        if let Some(window) = self.context_window { slot.context_window = window; }
+        if let Some(fast) = self.fast { slot.fast = fast; }
         slot.team = self.team;
-        if self.replace { Some(std::mem::replace(&mut slot.transcript, self.transcript)) }
-        else { slot.transcript.append(self.transcript); None }
-    }
-}
-
-struct Following {
-    ticket: Weak<()>,
-    reader: Follower,
-    tokens: u64,
-    cost: crate::provider::responses::Tally,
-}
-
-#[derive(Default)]
-pub(super) struct Worker {
-    followers: HashMap<usize, Following>,
-    folder_times: HashMap<PathBuf, SystemTime>,
-}
-
-impl Worker {
-    pub fn prune(&mut self) { self.followers.retain(|_, following| following.ticket.strong_count() != 0); }
-
-    pub fn follow(&mut self, slot: usize, ticket: Weak<()>, path: &Path, host: &Host) -> Result<Option<Followed>, String> {
-        let following = self.followers.get_mut(&slot).filter(|following| following.ticket.ptr_eq(&ticket));
-        let Some(following) = following else {
-            let reader = Follower::open(path).map_err(|error| error.to_string())?;
-            return Ok(Some(self.start(slot, ticket, reader, host)));
-        };
-        let before = following.reader.session.entries().len();
-        let Some(mut replace) = following.reader.advance().map_err(|error| error.to_string())? else { return Ok(None) };
-        // A new system snapshot changes the folded prompt, so use the full projection for it too.
-        replace |= following.reader.session.entries()[before.min(following.reader.session.entries().len())..].iter().any(|entry| matches!(entry, crate::session::SessionEntry::Message { message: AgentMessage::System(_), .. }));
-        let result = if replace { Followed::replacement(host, &following.reader.session) } else {
-            for entry in &following.reader.session.entries()[before..] {
-                if let crate::session::SessionEntry::Usage { provider, usage, .. } = entry { following.cost.add(usage, provider); }
+        slot.queued = self.queued;
+        slot.older = self.older;
+        let mut transcript = self.transcript;
+        match self.mode {
+            Mode::Add => { slot.transcript.append(transcript); None }
+            // Older messages go in front, and every place in the transcript moves, so it's made
+            // again; the tools' views the slot had stay, holding what it fetched of their output.
+            Mode::Prepend => {
+                let (tokens, cost) = (transcript.context_tokens, transcript.cost);
+                transcript.messages.extend(slot.transcript.messages.iter().cloned());
+                let mut joined = Transcript::from_messages(transcript.messages);
+                joined.tools.extend(slot.transcript.tools.iter().map(|(id, view)| (id.clone(), view.clone())));
+                (joined.context_tokens, joined.cost) = (tokens, cost);
+                Some(std::mem::replace(&mut slot.transcript, joined))
             }
-            let messages = following.reader.session.entries()[before..].iter().flat_map(crate::session::entry_context_messages);
-            let mut transcript = Transcript::from_messages(messages);
-            for message in &transcript.messages {
-                if let Some(usage) = crate::compaction::assistant_usage(message) { following.tokens = crate::provider::estimate::context_tokens(usage); }
-                else { following.tokens += crate::compaction::estimate_tokens(message); }
-                if let AgentMessage::Assistant(reply) = message { following.cost.add(&reply.usage, &reply.provider); }
-            }
-            (transcript.context_tokens, transcript.cost) = (following.tokens, following.cost);
-            Followed::metadata(host, &following.reader.session, transcript, false)
-        };
-        (following.tokens, following.cost) = (result.transcript.context_tokens, result.transcript.cost);
-        Ok(Some(result))
-    }
-
-    pub fn start(&mut self, slot: usize, ticket: Weak<()>, reader: Follower, host: &Host) -> Followed {
-        let result = Followed::replacement(host, &reader.session);
-        self.followers.insert(slot, Following { ticket, reader, tokens: result.transcript.context_tokens, cost: result.transcript.cost });
-        result
-    }
-
-    pub fn scan(&mut self, request: ScanRequest) -> Scan {
-        let ScanRequest { host, mut files, folders, known, tickets, mut projects, started, discover, agents, closed_before } = request;
-        for folder in folders {
-            for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
-                if let Some(file) = entry.path().to_str().and_then(|file| file.strip_suffix(crate::runtime::SOCKET_SUFFIX)) { files.insert(file.into()); }
+            // A command's report (/usage, /status, /help …) is this pane's, not the session's, so a
+            // frame that brings the whole view again (a new attachment, a compaction) would drop
+            // one that came before it. The pane keeps them, after what the host sent.
+            Mode::Replace => {
+                transcript.messages.extend(slot.transcript.messages.iter().filter(|message| super::commands::is_report(message)).cloned());
+                Some(std::mem::replace(&mut slot.transcript, transcript))
             }
         }
-        let mut models = HashMap::new();
-        let mut index = None;
-        let statuses = files.iter().map(|file| {
-            let status = crate::runtime::status(file);
-            if status.is_some() && !known.contains(file) {
-                let model = index.get_or_insert_with(|| crate::session::index::Index::open(&host.agent_dir)).metadata(file).ok().and_then(|metadata| metadata.1).map_or(String::new(), |(_, id)| id);
-                models.insert(file.clone(), model);
-            }
-            (file.clone(), status)
-        }).collect();
-        let modified = known.iter().map(|file| (file.clone(), file.metadata().ok().and_then(|metadata| metadata.modified().ok()))).collect();
-        let closed = crate::session::closed_sessions(&host.agent_dir);
-        let mut summaries = Vec::new();
-        if discover {
-            for entry in std::fs::read_dir(host.agent_dir.join("sessions")).into_iter().flatten().flatten() {
-                let folder = entry.path();
-                let Some(modified) = entry.metadata().ok().and_then(|metadata| metadata.modified().ok()) else { continue };
-                if self.folder_times.get(&folder) == Some(&modified) { continue; }
-                for (modified, path) in crate::session::index::newest(crate::session::index::in_folder(&folder)) {
-                    let canonical = crate::tools::paths::canonical(&path);
-                    if modified < started || known.contains(&canonical) || closed.contains_key(&canonical) { continue; }
-                    if let Ok(summary) = index.get_or_insert_with(|| crate::session::index::Index::open(&host.agent_dir)).summary(&path, modified, false)
-                        && summary.cwd.is_dir() { summaries.push(summary); }
-                }
-                self.folder_times.insert(folder, modified);
-            }
-        }
-        projects.extend(summaries.iter().map(|summary| summary.cwd.clone()));
-        let managers = if discover || !projects.is_empty() { managers(&host, projects) } else { Managers::default() };
-        Scan { statuses, models, modified, tickets, closed, closed_before, summaries, managers, agents, index }
     }
-}
-
-#[derive(Default)]
-pub(super) struct Managers {
-    pub rows: Vec<(PathBuf, PathBuf, String, bool)>,
-    pub projects: HashMap<PathBuf, PathBuf>,
-}
-pub(super) fn managers(host: &Host, projects: BTreeSet<PathBuf>) -> Managers {
-    let (mut seen, mut grouping) = (BTreeSet::new(), HashMap::new());
-    let managers = projects.iter().filter_map(|cwd| {
-        let managed = crate::manager::managed_project(&host.agent_dir, cwd);
-        grouping.insert(cwd.clone(), managed.as_ref().map_or(cwd.as_path(), |(folder, _)| folder).to_path_buf());
-        managed
-    })
-        .filter(|(cwd, _)| seen.insert(cwd.to_path_buf())).map(|(cwd, path)| (cwd.to_path_buf(), path, crate::manager::PROJECT_NAME.to_string()))
-        .chain(crate::manager::session_file(&host.agent_dir).map(|path| (crate::manager::home(&host.agent_dir), path, crate::manager::assistant_name(&host.agent_dir))));
-    let rows = managers.flat_map(|(cwd, path, title)| {
-        let advisor = crate::manager::advisor(&host.agent_dir, &cwd).map(|file| (cwd.clone(), file, crate::manager::ADVISOR_NAME.to_string(), true));
-        [Some((cwd, path, title, false)), advisor]
-    }).flatten().map(|(cwd, path, title, advisor)| (cwd, crate::tools::paths::canonical(&path), title, advisor)).collect();
-    Managers { rows, projects: grouping }
-}
-
-pub(super) struct ScanRequest {
-    pub host: Arc<Host>,
-    pub files: BTreeSet<PathBuf>,
-    pub folders: BTreeSet<PathBuf>,
-    pub known: BTreeSet<PathBuf>,
-    pub tickets: HashMap<PathBuf, Weak<()>>,
-    pub projects: BTreeSet<PathBuf>,
-    pub started: SystemTime,
-    pub discover: bool,
-    pub agents: bool,
-    pub closed_before: HashMap<PathBuf, i64>,
-}
-
-pub(super) struct Scan {
-    pub statuses: BTreeMap<PathBuf, Option<Value>>,
-    pub models: HashMap<PathBuf, String>,
-    pub modified: HashMap<PathBuf, Option<SystemTime>>,
-    pub tickets: HashMap<PathBuf, Weak<()>>,
-    pub closed: HashMap<PathBuf, i64>,
-    pub closed_before: HashMap<PathBuf, i64>,
-    pub summaries: Vec<crate::host::SessionSummary>,
-    pub managers: Managers,
-    pub agents: bool,
-    pub index: Option<crate::session::index::Index>,
 }

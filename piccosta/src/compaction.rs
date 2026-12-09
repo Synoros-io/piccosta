@@ -9,7 +9,7 @@
 //
 // The flow: `prepare` picks what to summarize from the session (None when there's nothing to),
 // `summarize_in_place` asks the model, and the agent writes the entry and says so (agent.rs). Left out:
-// codemode's nested calls in the file lists (piccosta has no codemode) and extension hooks.
+// extension hooks.
 
 use crate::config::CompactionSettings;
 use crate::message::{
@@ -29,58 +29,80 @@ use tokio::sync::mpsc;
 const CHARS_PER_TOKEN: f64 = 4.0;
 const ESTIMATED_IMAGE_CHARS: usize = 4800;
 
-pub const SUMMARIZATION_SYSTEM_PROMPT: &str = "You write the checkpoint a coding session continues from after its earlier messages are dropped. You read the conversation and write the summary in the format asked for. You don't answer anything in the conversation or carry on with its work.";
+pub const SUMMARIZATION_SYSTEM_PROMPT: &str = "You write the checkpoint a coding session continues from after its earlier messages are dropped. STOP working on the most recent task; do NOT scope this checkpoint only to the latest turn or active filler work. Read the entire conversation chronologically from the earliest message available in this request (including any previous checkpoint), and write the summary in the exact format asked for. You don't answer anything in the conversation or carry on with its work.";
 
-const SUMMARIZATION_PROMPT: &str = "The messages above are the conversation so far. Do not quote or paraphrase the project instructions or recent project notes from the system prompt anywhere in the checkpoint; they are attached again after compaction. Write the checkpoint the session will continue from, in this format:
+const SUMMARIZATION_PROMPT: &str = "The messages above are the conversation so far. Do not quote or paraphrase the project instructions or recent project notes from the system prompt; they are attached again after compaction. Carry forward still-relevant facts, rules and decisions from any earlier checkpoint verbatim unless explicitly superseded.
+
+IMPORTANT — Chronological sweep before writing: scan from the EARLIEST message available in this request through the latest turn (not just the active task). Earlier tool outputs, inbox/teammate messages, and notes marked 'for later' or 'background' are frequently needed by upcoming tasks; never drop them just because recent turns focused on a different task.
+
+Write the checkpoint the session will continue from:
 
 ## The user's continuing rules
-Rules the user gave for the work as a whole (project or collaboration only). Each rule: exact quotation — original date/offset or 'date unknown' — a few words about what it concerned. Task instructions belong with their task under Goal, Done or In progress, never here; finished or superseded instructions are not active obligations. Re-judge previous summaries' lists; do not inherit their claims of standing authority. Pins, check-ins and reports are past context, not new instructions. Use dates tied to the quoted source, not its summary or replay; unknown dates stay unknown.
+Standing rules the user gave for the work as a whole (quote exact wording with date/offset or 'date unknown' and brief scope; distinguish standing rules from superseded ones). Put task-specific instructions under Goal/Done/In progress instead. Re-judge prior lists; treat pins, check-ins and reports as past context, not new instructions.
 
 ## Goal
-What the user wants done. More than one item if the session covers several things.
+What the user wants done (list each item if there are several). Preserve every user constraint, quantitative target, hardware/budget/time limit, and explicit directive verbatim with exact numbers across compactions unless the user explicitly withdrew it. An assistant's later inference, microbenchmark extrapolation, or claim that a target is infeasible NEVER overrides or replaces an earlier user constraint or first-principles calculation.
 
 ## Done
-- What's finished, with the exact files, functions and commands.
+- Finished work, with exact file paths, symbols, commands and verification results.
 
 ## In progress
-- What was being worked on when the conversation was cut, and how far it got.
+- Active work when cut, current state, and any uncommitted edits or running jobs.
 
 ## Blocked
-- What's stopping progress, if anything.
+- Blockers or open questions, if any.
 
 ## Decisions
-- Each decision and the reason for it.
+- Key decisions and why they were made.
 
 ## Next
-1. What comes next, in order.
+1. Next steps in order.
 
 ## Facts needed to continue
-- Paths, names, numbers, error messages and references, exactly as they appeared.
+- Chronological inventory of exact verbatim details from ALL earlier user messages, tool outputs, inbox/teammate messages, and files needed for later tasks without re-reading or guessing:
+  - External/teammate constraints and rules (dependency bans, forbidden/generated files, retry/backoff/rate limits, required timestamp/wire formats, API rules) — even if earlier messages called them background or for later work.
+  - Exact non-secret identifiers (such as config, routing, header, merchant, or sandbox IDs), endpoints, paths, config keys/values, flags, numbers, and error strings. Preserve non-secret identifiers verbatim; for any secret or credential (such as private keys, passwords, API keys, session cookies, or OAuth tokens), record only its authorized retrieval source, never its value.
+  - First-principles calculations, theoretical bounds, and existing codebase/file/kernel inventory found during exploration — explicitly separated from unverified assistant inferences or speculations. Never promote an unverified late-turn assistant estimate as a settled finding while dropping earlier user constraints, first-principles math, or repo inventory that contradict it.
+  - Non-obvious findings and caveats.
 
-This checkpoint is the main thing the session continues from. Write it in full, keeping paths, names and error messages exact.";
+Write this checkpoint in full; never paraphrase away concrete numbers, constraints, formats, rules, or identifiers.";
 
 // The checkpoint needs more room than its pinned context (2026-11-14): aim for 10k answer
 // tokens, lowered to half the available output so reasoning and length variation have room.
 const SUMMARY_TARGET_TOKENS: u64 = 10_000;
 const SUMMARY_OUTPUT_SHARE: u64 = 2;
+// Explicit wire output cap for maintenance calls (compaction + curation), including reasoning room,
+// so 4M-maxTokens models (e.g. OpenCode subq-savant-1.4-free) never ask for 4M output tokens.
+pub(crate) const MAINTENANCE_MAX_OUTPUT_TOKENS: u64 = 16_384;
 // Keep source metadata smaller than the checkpoint: 4k characters, including heading/omission.
 // This accompanies the reduced pin/index budgets from the same request.
 const SOURCE_DATE_CHARS: usize = 4_000;
 
 // Idle compaction's summary is asked for at the end of the session's own request, under the
 // session's system prompt, so the summarizer's role (SUMMARIZATION_SYSTEM_PROMPT) goes in the message.
-const IN_PLACE_PROMPT: &str = "piccosta is compacting this session now. Answer this message alone, in text, calling no tool.";
+const IN_PLACE_PROMPT: &str = "piccosta is compacting this session now. STOP working on the current task and answer this message alone, in text, calling no tool.";
 // What the session's views say of an idle compaction (Claude Code's words for its own).
 pub const IDLE_LINE: &str = "Compacted while idle, before the prompt cache expired";
 
 // What set a compaction off, as pi's events name it, and idle compaction's, which pi doesn't have.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Reason {
     Manual,
     Threshold,
     Overflow,
     Idle,
+}
+
+impl Reason {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Threshold => "threshold",
+            Self::Overflow => "overflow",
+            Self::Idle => "idle",
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -173,7 +195,10 @@ pub fn estimate_context_tokens(messages: &[AgentMessage]) -> Estimate {
         return Estimate { tokens: estimated, usage_tokens: 0, trailing_tokens: estimated, last_usage_index: None };
     };
     let usage_tokens = estimate::context_tokens(usage);
-    let trailing_tokens = messages[index + 1..].iter().map(estimate_tokens).sum();
+    // An external agent's count covers its whole turn, results included, so only a user message
+    // it hasn't been sent adds to it (estimate.rs after_count).
+    let external = matches!(&messages[index], AgentMessage::Assistant(reply) if crate::provider::is_external_agent(&reply.api));
+    let trailing_tokens = messages[index + 1..].iter().filter(|message| !external || matches!(message, AgentMessage::User(_))).map(estimate_tokens).sum();
     Estimate { tokens: usage_tokens + trailing_tokens, usage_tokens, trailing_tokens, last_usage_index: Some(index) }
 }
 
@@ -215,7 +240,98 @@ pub fn estimate_projected_context_tokens(projection: &[ProjectedEntry<'_>], bran
         .map(|system| estimate_tokens(&AgentMessage::System(system)))
         .unwrap_or(0);
     tokens += messages.iter().filter(|message| !matches!(message, AgentMessage::System(_))).map(estimate_tokens).sum::<u64>();
-    Estimate { tokens, usage_tokens: 0, trailing_tokens: tokens, last_usage_index: None }
+    // Right after a ContextEdit (before the next assistant response arrives), raw chars/4 ignores
+    // code token density and replayed thinking signatures. Calibrate against the latest trusted
+    // assistant usage in the same compaction era when available.
+    let calibrated = calibrate_post_edit_estimate(branch, tokens).unwrap_or(tokens);
+    Estimate { tokens: calibrated, usage_tokens: 0, trailing_tokens: calibrated, last_usage_index: None }
+}
+
+// Calibrate a post-ContextEdit character estimate using the ratio between the latest trusted
+// assistant response's reported input tokens and the unedited character estimate up to that
+// response, strictly within the same compaction era.
+fn calibrate_post_edit_estimate(branch: &[&SessionEntry], projected_tokens: u64) -> Option<u64> {
+    const MIN_CALIBRATION_SCALE: f64 = 0.5;
+    const MAX_CALIBRATION_SCALE: f64 = 3.0;
+    let last_compaction = branch.iter().rposition(|e| matches!(e, SessionEntry::Compaction { .. }));
+    let era_start = last_compaction.unwrap_or(0);
+    let (usage_idx, reported_tokens) = branch[era_start..]
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(rel, entry)| match entry {
+            SessionEntry::Message { message, .. } => {
+                let usage = assistant_usage(message)?;
+                let tok = estimate::context_tokens(usage);
+                (tok > 0).then_some((era_start + rel, tok))
+            }
+            _ => None,
+        })?;
+    // Only calibrate when a ContextEdit actually occurred after this usage entry.
+    let has_later_edit = branch[usage_idx + 1..]
+        .iter()
+        .any(|e| matches!(e, SessionEntry::ContextEdit { .. }));
+    if !has_later_edit {
+        return None;
+    }
+    // Reconstruct the unedited character estimate at `usage_idx` (including any edits from
+    // earlier in the kept range that were already in effect BEFORE `usage_idx`, excluding edits
+    // appended after `usage_idx`).
+    let mut pre_edits: std::collections::HashMap<&str, &Option<crate::session::ContextReplacement>> = std::collections::HashMap::new();
+    for entry in &branch[..usage_idx] {
+        if let SessionEntry::ContextEdit { target_id, replacement, .. } = entry {
+            pre_edits.insert(target_id.as_str(), replacement);
+        }
+    }
+    // Fold all system messages and prompt patches active up to `usage_idx` (matching how the
+    // projection folds sections and tools, rather than measuring only the final patch entry).
+    let sys_messages: Vec<AgentMessage> = branch[..=usage_idx]
+        .iter()
+        .filter_map(|e| match e {
+            SessionEntry::Message { message: m @ AgentMessage::System(_), .. } => Some(m.clone()),
+            _ => None,
+        })
+        .collect();
+    let sys_model_msgs = to_model_messages(&sys_messages, None);
+    let sys_tokens = transcript::current_system_message(&sys_model_msgs)
+        .map(|system| estimate_tokens(&AgentMessage::System(system)))
+        .unwrap_or(0);
+    // Start from `first_kept_entry_id` when a compaction began the era, else `0`.
+    let kept_start = last_compaction
+        .and_then(|ci| match branch[ci] {
+            SessionEntry::Compaction { first_kept_entry_id, .. } => {
+                branch.iter().position(|e| e.id() == first_kept_entry_id)
+            }
+            _ => None,
+        })
+        .unwrap_or(0);
+    let mut unedited_tokens = sys_tokens;
+    if let Some(ci) = last_compaction
+        && let SessionEntry::Compaction { summary, .. } = branch[ci]
+    {
+        unedited_tokens += tokens_for_chars(js::utf16_len(summary));
+    }
+    for entry in &branch[kept_start..usage_idx] {
+        if let SessionEntry::Message { message, .. } = entry {
+            if matches!(message, AgentMessage::System(_)) {
+                continue;
+            }
+            match pre_edits.get(entry.id()) {
+                Some(None) => {}
+                Some(Some(rep)) => {
+                    unedited_tokens += tokens_for_chars(js::utf16_len(&rep.content.to_string()));
+                }
+                None => {
+                    unedited_tokens += estimate_tokens(message);
+                }
+            }
+        }
+    }
+    if unedited_tokens == 0 {
+        return None;
+    }
+    let scale = (reported_tokens as f64 / unedited_tokens as f64).clamp(MIN_CALIBRATION_SCALE, MAX_CALIBRATION_SCALE);
+    Some(((projected_tokens as f64) * scale).round() as u64)
 }
 
 // Whether a context this size is past the point to compact: within reserveTokens of the window
@@ -357,18 +473,56 @@ fn add_unique(list: &mut Vec<String>, path: &str) {
 }
 
 impl FileOps {
-    // Record the read, write and edit calls an assistant message made (utils.ts:30-61).
-    fn record(&mut self, message: &AgentMessage) {
-        let AgentMessage::Assistant(assistant) = message else { return };
-        for block in &assistant.content {
-            let Content::ToolCall { name, arguments, .. } = block else { continue };
-            let Some(path) = arguments.get("path").and_then(Value::as_str).filter(|path| !path.is_empty()) else { continue };
-            match name.as_str() {
-                "read" => add_unique(&mut self.read, path),
-                "write" => add_unique(&mut self.written, path),
-                "edit" => add_unique(&mut self.edited, path),
+    fn record_call(&mut self, name: &str, arguments: Option<&Value>) {
+        let mut paths = Vec::new();
+        if let Some(path) = arguments
+            .and_then(|args| args.get("path").or_else(|| args.get("Path")))
+            .and_then(Value::as_str)
+            .filter(|path| !path.is_empty())
+        {
+            paths.push(path);
+        }
+        if let Some(locations) = arguments.and_then(|args| args.get("locations")).and_then(Value::as_array) {
+            for loc in locations {
+                if let Some(path) = loc.get("path").and_then(Value::as_str).filter(|path| !path.is_empty()) {
+                    paths.push(path);
+                }
+            }
+        }
+        for path in paths {
+            match name {
+                "read" | "read_file" => add_unique(&mut self.read, path),
+                "write" | "write_file" => add_unique(&mut self.written, path),
+                "edit" | "edit_file" => add_unique(&mut self.edited, path),
                 _ => {}
             }
+        }
+    }
+
+    fn record_nested(&mut self, details: Option<&Value>) {
+        for call in details.and_then(|details| details.get("calls")).and_then(Value::as_array).into_iter().flatten() {
+            if call.get("isError").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            if let Some(name) = call.get("name").and_then(Value::as_str) {
+                self.record_call(name, call.get("arguments"));
+            }
+        }
+    }
+
+    // Record direct read/write/edit tool calls and nested calls made inside python cells/jobs.
+    fn record(&mut self, message: &AgentMessage) {
+        match message {
+            AgentMessage::Assistant(assistant) => {
+                for block in &assistant.content {
+                    if let Content::ToolCall { name, arguments, .. } = block {
+                        self.record_call(name, Some(&Value::Object(arguments.clone())));
+                    }
+                }
+            }
+            AgentMessage::ToolResult(result) => self.record_nested(result.details.as_ref()),
+            AgentMessage::Custom(custom) => self.record_nested(custom.details.as_ref()),
+            _ => {}
         }
     }
 
@@ -600,6 +754,7 @@ fn summary_text(response: &AssistantMessage, label: &str) -> Result<String, Stri
             let error = response.error_message.as_deref().filter(|error| !error.is_empty()).unwrap_or("Unknown error");
             return Err(format!("{label} failed: {error}"));
         }
+        StopReason::Aborted => return Err(format!("{label} was cancelled")),
         StopReason::Length => return Err(format!("{label} failed: generation hit the token cap and the summary is incomplete")),
         _ => {}
     }
@@ -609,10 +764,16 @@ fn summary_text(response: &AssistantMessage, label: &str) -> Result<String, Stri
     Some(blocks_text(&response.content, "\n")).filter(|text| !text.trim().is_empty()).ok_or_else(|| format!("{label} returned empty text"))
 }
 
+// The appended summary prompt text for an ACP session summarized in place on its warm cache.
+pub fn acp_summary_prompt(instructions: Option<&str>, source_dates: &str) -> String {
+    let focus = instructions.filter(|focus| !focus.is_empty()).map(|focus| format!("\n\nAdditional focus: {focus}")).unwrap_or_default();
+    format!("{IN_PLACE_PROMPT} {SUMMARIZATION_SYSTEM_PROMPT}\n\n{SUMMARIZATION_PROMPT}\nAim for about {SUMMARY_TARGET_TOKENS} tokens of checkpoint text; this is a soft target, not padding. Prioritize what the next session needs within that room.{focus}{source_dates}")
+}
+
 // The appended summary request, shared with the fitter so these instructions take room too.
 fn summary_prompt(model: &Model, messages: &[Message], thinking: &str, instructions: Option<&str>, source_dates: &str) -> UserMessage {
     let focus = instructions.filter(|focus| !focus.is_empty()).map(|focus| format!("\n\nAdditional focus: {focus}")).unwrap_or_default();
-    let prompt = |target| UserMessage { content: TextOrBlocks::Text(format!("{IN_PLACE_PROMPT} {SUMMARIZATION_SYSTEM_PROMPT}\n\n{SUMMARIZATION_PROMPT}\nAim for about {target} tokens of checkpoint text; this is a soft target, not padding. Prioritize what the next session needs within that room.{focus}{source_dates}")), timestamp: clock::now_ms(), timer: None, origin: crate::message::InputOrigin::Harness { name: "compaction".into() }, voice: None };
+    let prompt = |target| UserMessage { content: TextOrBlocks::Text(format!("{IN_PLACE_PROMPT} {SUMMARIZATION_SYSTEM_PROMPT}\n\n{SUMMARIZATION_PROMPT}\nAim for about {target} tokens of checkpoint text; this is a soft target, not padding. Prioritize what the next session needs within that room.{focus}{source_dates}")), timestamp: clock::now_ms(), timer: None, origin: crate::message::InputOrigin::Harness { name: "compaction".into() }, voice: None, steer_id: None, harness_notice: false, rewritable_notice_envelope: false };
     // Include the target sentence itself in the same resolved context the output limiter sees.
     // The full target has at least as many digits as the reduced one, so this is conservative.
     let full = [messages, &[Message::User(prompt(SUMMARY_TARGET_TOKENS))]].concat();
@@ -644,11 +805,17 @@ pub fn strip_legacy_direction(messages: &mut [AgentMessage]) {
     }
 }
 
-// Measure the complete summary request using the same provider projection as the send guard.
+// Measure the complete summary request using the same provider projection as the send guard, the
+// way compaction's trigger measures the context (estimate::request_estimate).
 pub fn summary_request_tokens(messages: &[AgentMessage], model: &Model, session: &Session, thinking: &str, instructions: Option<&str>) -> u64 {
+    estimate::request_estimate(model, &summary_request(messages, model, session, thinking, instructions))
+}
+
+// The summary request as it's sent: the context's messages, then the summary prompt.
+fn summary_request(messages: &[AgentMessage], model: &Model, session: &Session, thinking: &str, instructions: Option<&str>) -> Vec<Message> {
     let mut request = to_model_messages(messages, session.header().notice_token.as_deref());
     request.push(Message::User(summary_prompt(model, &request, thinking, instructions, &source_dates(session, messages))));
-    estimate::request_tokens(model, &request)
+    request
 }
 
 // A compaction's summary (agent.rs run_auto_compaction): `request` is the session's own, as its
@@ -660,7 +827,7 @@ pub async fn summarize_in_place(request: Request<'_>, instructions: Option<&str>
     // A protected summary or one oversized turn may survive fit. Refuse that request rather than
     // send it over the input ceiling or cut the user's text; a failed compaction keeps the history.
     if let Some(limit) = request.model.max_input_tokens {
-        let tokens = estimate::request_tokens(request.model, &messages);
+        let tokens = estimate::request_estimate(request.model, &messages);
         if tokens > limit {
             let mut failed = provider::new_output(request.model, &request.model.api);
             failed.stop_reason = StopReason::Error;
@@ -670,7 +837,17 @@ pub async fn summarize_in_place(request: Request<'_>, instructions: Option<&str>
         }
     }
     let (sender, _receiver) = mpsc::unbounded_channel();
-    provider::stream(Request { messages: &messages, in_place: true, ..request }, sender).await
+    provider::stream(
+        Request {
+            messages: &messages,
+            in_place: true,
+            max_output_tokens: Some(MAINTENANCE_MAX_OUTPUT_TOKENS),
+            readonly_cache_breakpoint: true,
+            ..request
+        },
+        sender,
+    )
+    .await
 }
 
 // The agent records the response's usage and checks its cache before deciding whether it is a
@@ -679,64 +856,84 @@ pub fn accept_summary(preparation: &Preparation, response: AssistantMessage) -> 
     Ok(finish(preparation, summary_text(&response, "Summarization")?, response.usage))
 }
 
-// A context cut to fit `budget` tokens for its summary request (a no-op when it fits). Tool results
-// are shortened first: those after the last answer (what overflowed; everything before them is what
+// A context cut to fit `budget` tokens for its summary request (a no-op when it fits, as it does
+// whenever the model's own count of the last request left room). Tool results are shortened first,
+// the longest first: those after the last answer (what overflowed; everything before them is what
 // the last request sent and the cache holds), then all of them. Past that the oldest turns go, but
 // never a system message or the previous compaction's summary, which the new one has to carry on.
 // Measure the whole summary request, including its prompt and resolved tools.
 pub fn fit(messages: &mut Vec<AgentMessage>, budget: u64, model: &Model, session: &Session, thinking: &str, instructions: Option<&str>) {
-    let total = |messages: &[AgentMessage]| summary_request_tokens(messages, model, session, thinking, instructions);
+    let request = |messages: &[AgentMessage]| summary_request(messages, model, session, thinking, instructions);
+    // Once anything before the last answer is cut, the counts the answers carry no longer describe
+    // what's sent, so from then on the request is measured from its text, in the model's own units:
+    // `scale`, the model's count of the whole request over the estimate from its characters (1
+    // with no count to go on), so a cut takes off what it would and no more.
+    let whole = request(messages);
+    let scale = estimate::request_estimate(model, &whole) as f64 / estimate::request_tokens(model, &whole).max(1) as f64;
+    let total = |messages: &[AgentMessage], counted: bool| {
+        let request = request(messages);
+        if counted { estimate::request_estimate(model, &request) } else { (estimate::request_tokens(model, &request) as f64 * scale) as u64 }
+    };
     let tail = messages.iter().rposition(|message| matches!(message, AgentMessage::Assistant(_))).map_or(0, |at| at + 1);
     let mut cut_before_answer = false;
     for from in [tail, 0] {
-        let now = total(messages);
-        if now > budget {
-            shorten_results(messages, from, budget, now, estimate::CHARS_PER_TOKEN);
-            cut_before_answer |= from < tail;
-        }
+        let now = total(messages, true);
+        // What's after the last answer is estimated from its characters as it is, the rest in the
+        // model's units.
+        let chars_per_token = if from < tail { estimate::CHARS_PER_TOKEN / scale } else { estimate::CHARS_PER_TOKEN };
+        if now > budget && shorten_results(messages, from, now - budget, chars_per_token) && from < tail { cut_before_answer = true; }
     }
+    let uncounted = |messages: &mut Vec<AgentMessage>| for message in messages.iter_mut() {
+        if let AgentMessage::Assistant(answer) = message {
+            answer.usage = Usage::default();
+            answer.prefix_altered = true;
+        }
+    };
+    if cut_before_answer { uncounted(messages); }
     let kept = |message: &AgentMessage| matches!(message, AgentMessage::System(_) | AgentMessage::CompactionSummary(_));
-    while total(messages) > budget {
+    while total(messages, !cut_before_answer) > budget {
         let Some(first) = messages.iter().position(|message| !kept(message)) else { break };
         let Some(next) = messages[first + 1..].iter().position(|message| matches!(message, AgentMessage::User(_))).map(|at| first + 1 + at) else { break };
         let cut: Vec<usize> = (first..next).filter(|&at| !kept(&messages[at])).collect();
         for at in cut.into_iter().rev() {
             messages.remove(at);
         }
+        if !cut_before_answer { uncounted(messages); }
         cut_before_answer = true;
-    }
-    // Once anything before the last answer is cut, the token counts the answers carry no longer
-    // describe what's sent, so the request is measured from its text instead.
-    if cut_before_answer {
-        for message in messages.iter_mut() {
-            if let AgentMessage::Assistant(answer) = message {
-                answer.usage = Usage::default();
-            }
-        }
     }
 }
 
-// The text of each tool result from `from` on cut to one length, so that `messages` (now `total`
-// tokens) comes to `budget`.
-fn shorten_results(messages: &mut [AgentMessage], from: usize, budget: u64, total: u64, chars_per_token: f64) {
-    let texts = |message: &AgentMessage| match message {
-        AgentMessage::ToolResult(result) => result.content.iter().filter_map(|block| if let Content::Text { text, .. } = block { Some(text.chars().count()) } else { None }).collect(),
+// Take `excess` tokens off the tool results from `from` on, at `chars_per_token`, the longest first: every text
+// longer than one cap is cut to it, the longest cap that takes enough off, so a short result is
+// never touched and as few are cut as can be. Lengths are UTF-16 units, as truncate_for_summary
+// counts them. Output: whether any text was cut.
+fn shorten_results(messages: &mut [AgentMessage], from: usize, excess: u64, chars_per_token: f64) -> bool {
+    let length = |text: &str| text.encode_utf16().count();
+    let lengths: Vec<usize> = messages[from..].iter().flat_map(|message| match message {
+        AgentMessage::ToolResult(result) => result.content.iter().filter_map(|block| if let Content::Text { text, .. } = block { Some(length(text)) } else { None }).collect(),
         _ => Vec::new(),
-    };
-    let lengths: Vec<usize> = messages[from..].iter().flat_map(texts).collect();
-    let chars: usize = lengths.iter().sum();
-    let room = budget.saturating_sub(total.saturating_sub((chars as f64 / chars_per_token) as u64));
-    // Each cut text ends with a note of what was cut, which takes room too.
-    let max_chars = ((room as f64 * chars_per_token) as usize / lengths.len().max(1)).saturating_sub(TRUNCATION_NOTE_CHARS);
+    }).collect();
+    let wanted = (excess as f64 * chars_per_token).ceil() as usize;
+    // What cutting each text past `cap` to it takes off: a cut text keeps `cap` units and a note of
+    // what was cut. The longest cap that takes off enough, or none at all when even that can't.
+    let taken = |cap: usize| lengths.iter().map(|&length| length.saturating_sub(cap + TRUNCATION_NOTE_CHARS)).sum::<usize>();
+    let (mut low, mut high) = (0, lengths.iter().copied().max().unwrap_or(0));
+    while low < high {
+        let middle = (low + high).div_ceil(2);
+        if taken(middle) >= wanted { low = middle } else { high = middle - 1 }
+    }
+    let mut cut = false;
     for message in &mut messages[from..] {
         if let AgentMessage::ToolResult(result) = message {
             for block in &mut result.content {
-                if let Content::Text { text, .. } = block {
-                    *text = truncate_for_summary(text, max_chars);
+                if let Content::Text { text, .. } = block && length(text) > low + TRUNCATION_NOTE_CHARS {
+                    *text = truncate_for_summary(text, low);
+                    cut = true;
                 }
             }
         }
     }
+    cut
 }
 
 // The summary with the file lists after it, and what pi stores with it.

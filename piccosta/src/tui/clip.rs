@@ -159,7 +159,9 @@ pub fn cells<'a>(row: &'a Line, (message, number, before): Row) -> Cells<'a> {
     let (mut column, mut count) = (0u16, before);
     let cells = row.styled_graphemes(Style::new()).map(|grapheme| {
         let (characters, width) = (grapheme.symbol.chars().filter(|character| !character.is_whitespace()).count(), grapheme.symbol.width() as u16);
-        let cell = (column, width, grapheme.symbol, (message, 2 * count + usize::from(characters > 0), if characters > 0 { 0 } else { number }));
+        // Decoration keeps its place, so selecting and highlighting don't change, but copies as nothing.
+        let symbol = if grapheme.style.sub_modifier.contains(super::render::DECORATION) { "" } else { grapheme.symbol };
+        let cell = (column, width, symbol, (message, 2 * count + usize::from(characters > 0), if characters > 0 { 0 } else { number }));
         (column, count) = (column.saturating_add(width), count + characters);
         cell
     });
@@ -213,9 +215,25 @@ pub fn span(row: &Line, at @ (message, number, before): Row, from: Point, to: Po
     if (from..=to).contains(end) { Some((span.map_or(after, |span| span.0), u16::MAX)) } else { span }
 }
 
-// The text from `from` to `to` on these rows, a line per row with the spaces at its ends dropped.
-pub fn text<'a>(rows: impl Iterator<Item = Cells<'a>>, from: Point, to: Point) -> String {
-    let lines = rows.filter(|(cells, end)| cells.first().map_or(*end, |cell| cell.3) <= to && *end >= from);
-    let lines = lines.map(|(cells, _)| cells.iter().filter(|cell| (from..=to).contains(&cell.3)).map(|cell| cell.2).collect::<String>().trim_end().to_string());
-    lines.collect::<Vec<_>>().join("\n")
+// Whether a long line wrapped out of this row onto the next (render::WRAPPED).
+pub fn wrapped(row: &Line) -> bool {
+    row.style.sub_modifier.contains(super::render::WRAPPED)
+}
+
+// The text from `from` to `to` on these rows, each with whether it wrapped onto the next. A row that
+// wrapped runs on into the next, as the line it came from; any other ends its line, the spaces at
+// its end dropped.
+pub fn text<'a>(rows: impl Iterator<Item = (Cells<'a>, bool)>, from: Point, to: Point) -> String {
+    let mut copied = String::new();
+    for ((cells, _), wrapped) in rows.filter(|((cells, end), _)| cells.first().map_or(*end, |cell| cell.3) <= to && *end >= from) {
+        let line: String = cells.iter().filter(|cell| (from..=to).contains(&cell.3)).map(|cell| cell.2).collect();
+        if wrapped {
+            copied.push_str(&line);
+        } else {
+            copied.push_str(line.trim_end());
+            copied.push('\n');
+        }
+    }
+    if copied.ends_with('\n') { copied.pop(); }
+    copied
 }

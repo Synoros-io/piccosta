@@ -30,9 +30,7 @@ use uuid::Uuid;
 pub const CONTINUE_NOTE: &str = "[Continue from the tool results above.]";
 // A user message with nothing in it, the same placeholder in the prompt and in a rebuilt history.
 const EMPTY_USER_CONTENT: &str = "[empty]";
-// An errored tool result with no output: the API refuses an empty one ("content cannot be empty if
-// is_error is true"), and a refused block in history would fail every later request.
-pub const EMPTY_ERROR_RESULT: &str = "[tool failed with no output]";
+use crate::mcp::EMPTY_ERROR_RESULT;
 // pi's own answer for a tool call that never got a result (transform-messages.ts).
 const NO_RESULT_PROVIDED: &str = "No result provided";
 // cc-session-io's answer for one its repair finds unanswered, and for a result with no call.
@@ -104,7 +102,7 @@ pub fn fingerprint(message: &Message) -> String {
         Message::Assistant(assistant) => {
             let content: Vec<Value> = assistant.content.iter().map(|block| match block {
                 Content::Text { text, .. } => json!({"type": "text", "text": text}),
-                Content::Thinking { thinking, thinking_signature, redacted } => json!({"type": "thinking", "thinking": thinking,
+                Content::Thinking { thinking, thinking_signature, redacted, .. } => json!({"type": "thinking", "thinking": thinking,
                     "signature": thinking_signature.as_deref().unwrap_or(""), "redacted": *redacted == Some(true)}),
                 Content::ToolCall { id, name, arguments, .. } => json!({"type": "toolCall", "id": id, "name": name, "arguments": arguments}),
                 Content::Image { .. } => json!({"type": "image"}),
@@ -284,6 +282,9 @@ pub fn convert(messages: &[Message], served: &[ToolDefinition]) -> Vec<Value> {
                 }
                 let mut blocks: Vec<Value> = assistant.content.iter().filter_map(|block| match block {
                     Content::Text { text, .. } if !text.is_empty() => Some(json!({"type": "text", "text": text})),
+                    Content::Thinking { .. } if assistant.prefix_altered => None,
+                    Content::Thinking { thinking_signature: Some(signature), redacted: Some(true), .. } if assistant.provider == PROVIDER && !signature.is_empty() =>
+                        Some(json!({"type": "redacted_thinking", "data": signature})),
                     Content::Thinking { thinking, thinking_signature: Some(signature), .. } if assistant.provider == PROVIDER && !signature.is_empty() =>
                         Some(json!({"type": "thinking", "thinking": thinking, "signature": signature})),
                     Content::ToolCall { id, name, arguments, .. } =>

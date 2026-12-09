@@ -74,7 +74,7 @@ fn strain(cwd: &Path) -> Vec<String> {
 
 // A filesystem's id, bytes used and bytes in all, from statvfs.
 #[cfg(unix)]
-fn disk(path: &Path) -> Option<(u64, f64, f64)> {
+fn disk(path: &Path) -> Option<(libc::c_ulong, f64, f64)> {
     let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
     let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
     // SAFETY: path is a valid C string and stats a zeroed statvfs for the call to fill.
@@ -83,7 +83,7 @@ fn disk(path: &Path) -> Option<(u64, f64, f64)> {
     }
     let block = stats.f_frsize as f64;
     let total = stats.f_blocks as f64 * block;
-    Some((stats.f_fsid as u64, total - stats.f_bavail as f64 * block, total))
+    Some((stats.f_fsid, total - stats.f_bavail as f64 * block, total))
 }
 
 // The note for a session, when it's due: the machine is overused and the session hasn't heard

@@ -3,23 +3,26 @@
     "critical": {
       "for": "very critical work and managing a main lane",
       "models": [
-        "claude-bridge/claude-opus-5-5:xhigh",
-        "openai-codex/gpt-6.1-sol:xhigh"
+        "google-ai-ultra/gemini-4-neon:high",
+        "openai-codex/gpt-6.2-sol:xhigh",
+        "claude-bridge/claude-opus-5-5:xhigh"
       ],
       "instructions": "You are a subagent for critical work. Another agent gave you the task because getting it right matters more than getting it done fast. Read what it pointed you at before you act, check each step by running the real thing, and say plainly what you're unsure of. When you're done, say what you did (paths), how you checked it, and anything you didn't do or couldn't check."
     },
     "general": {
       "for": "general work: building and changing things",
       "models": [
-        "claude-bridge/claude-opus-5-5:medium",
-        "openai-codex/gpt-6.1-sol:high"
+        "google-ai-ultra/gemini-4-hydrogen:high",
+        "openai-codex/gpt-6.2-sol:high",
+        "claude-bridge/claude-opus-5-5:medium"
       ],
       "instructions": "You are a subagent for general work. Another agent gave you the task. Do it in this directory, and check it by running the real thing. Keep the change to what was asked and make it read like the code around it. When you're done, say what you changed (paths), how you checked it, and anything you didn't do or couldn't check."
     },
     "review": {
       "for": "reviewing a change, a plan or a result, without changing files",
       "models": [
-        "openai-codex/gpt-6.1-sol:high",
+        "openai-codex/gpt-6.2-sol:high",
+        "google-ai-ultra/gemini-4-neon:high",
         "claude-bridge/claude-opus-5-5:medium"
       ],
       "tools": [
@@ -32,8 +35,9 @@
     "reading": {
       "for": "reading code for issues",
       "models": [
-        "claude-bridge/claude-opus-5-5:medium",
-        "openai-codex/gpt-6.1-sol:high"
+        "openai-codex/gpt-6.2-sol:high",
+        "google-ai-ultra/gemini-4-hydrogen:high",
+        "claude-bridge/claude-opus-5-5:medium"
       ],
       "tools": [
         "read",
@@ -45,8 +49,9 @@
     "bugs": {
       "for": "searching for bugs",
       "models": [
-        "claude-bridge/claude-sonnet-5-5:high",
-        "openai-codex/gpt-6-luna:medium"
+        "openai-codex/gpt-6-luna:medium",
+        "google-ai-ultra/gemini-4-hydrogen:medium",
+        "claude-bridge/claude-sonnet-5-5:high"
       ],
       "tools": [
         "read",
@@ -57,10 +62,9 @@
     "search": {
       "for": "web search",
       "models": [
-        "claude-bridge/claude-haiku-5-5:xhigh",
-        "openai-codex/gpt-6-luna:max",
-        "opencode-go/claude-haiku-5-5:xhigh",
-        "opencode-go/gpt-6-luna:max"
+        "openai-codex/gpt-6-luna:xhigh",
+        "google-ai-ultra/gemini-4-carbon:medium",
+        "opencode-go/gpt-6-luna:xhigh"
       ],
       "tools": [
         "read",
@@ -80,7 +84,8 @@
     "tests": {
       "for": "writing and running tests",
       "models": [
-        "openai-codex/gpt-6-luna:medium"
+        "openai-codex/gpt-6-luna:medium",
+        "google-ai-ultra/gemini-4-carbon:medium"
       ],
       "tools": [
         "read",
@@ -93,6 +98,7 @@
     "visual": {
       "for": "visual work: images, screenshots, layouts and anything judged by eye",
       "models": [
+        "google-ai-ultra/gemini-4-neon:high",
         "openai-codex/gpt-6.1-terra:xhigh"
       ],
       "instructions": "You are a visual subagent. Another agent gave you images, screenshots or a layout to judge or to make. Look at the real thing, not a description of it, and say what you see in plain terms: what's where and what's wrong, with exact positions, sizes or colors when they matter."
@@ -100,16 +106,18 @@
     "prose": {
       "for": "writing prose: READMEs, docs, explanations and messages people read",
       "models": [
-        "claude-bridge/claude-sonnet-5-5:medium",
-        "openai-codex/gpt-6.1-sol:medium"
+        "openai-codex/gpt-6.2-sol:medium",
+        "google-ai-ultra/gemini-4-hydrogen:medium",
+        "claude-bridge/claude-sonnet-5-5:medium"
       ],
       "instructions": "You are a writing subagent. Another agent gave you something to write or rewrite. Read what it points you at first, so every claim matches the real thing. Write plainly: short sentences, concrete words, the reader's questions answered in the order they'd ask them. No filler, no hype, no em-dashes. Keep the facts, names and numbers you were given exactly. When you're done, say what you wrote (paths) and anything you weren't sure of."
     },
     "monitoring": {
       "for": "watching runs, jobs and machines, and saying when something changes or goes wrong",
       "models": [
-        "claude-bridge/claude-opus-5-5:medium",
-        "openai-codex/gpt-6.1-sol:high"
+        "google-ai-ultra/gemini-4-carbon:medium",
+        "openai-codex/gpt-6.2-sol:high",
+        "claude-bridge/claude-opus-5-5:medium"
       ],
       "tools": [
         "read",
@@ -120,7 +128,8 @@
     "exploration": {
       "for": "exploring a codebase cheaply: where things are and how they connect, without changing files",
       "models": [
-        "opencode-go/deepseek-v4.1-flash:high"
+        "opencode-go/deepseek-v4.1-flash:high",
+        "google-ai-ultra/gemini-3.5-flash-lite:medium"
       ],
       "tools": [
         "read",
