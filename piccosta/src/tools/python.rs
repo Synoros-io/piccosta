@@ -286,6 +286,11 @@ pub fn bind(list: Vec<Arc<dyn Tool>>, settings: &crate::config::Settings, model:
 // `python.mode` is "only" or "offer" for the ACP model. Excludes `computer` and `context` (which
 // requires a piccosta-owned foreground turn).
 pub fn for_mcp(list: &[Arc<dyn Tool>], settings: &crate::config::Settings, model: &crate::model::Model, shared: &ToolShared) -> Option<Arc<dyn Tool>> {
+    // External agents (agy/acp) own their native tools; only expose MCP `python` when `python.mode`
+    // is explicitly configured for them rather than via the unset native default ("offer").
+    if settings.get("python.mode").is_none() {
+        return None;
+    }
     let mode = mode(settings, &format!("{}/{}", model.provider, model.id));
     if !matches!(mode.as_str(), "only" | "offer")
         || shared.read_only

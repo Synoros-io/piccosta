@@ -41,6 +41,8 @@ struct ProviderStats {
     sessions_ge_150k: u64,
     sessions_ge_300k: u64,
     prunes: u64,
+    prune_spans: u64,
+    prune_span_steps: u64,
     prune_dropped: u64,
     prune_noted: u64,
     prune_calls_trimmed: u64,
@@ -108,7 +110,9 @@ fn scan_session(path: &Path, by_provider: &mut BTreeMap<String, ProviderStats>) 
     let mut thinking_chars: usize = 0;
     let mut thinking_sig_chars: usize = 0;
     let mut user_chars: usize = 0;
-    let mut entry_tr_sizes: std::collections::HashMap<String, (bool, usize)> = std::collections::HashMap::new();
+    // Per-entry char contributions `(toolcall, tr_big, tr_small, asst_text, thinking, sig, user)`
+    // so ContextEdit omissions/replacements accurately update peak composition for ALL roles.
+    let mut entry_chars: std::collections::HashMap<String, (usize, usize, usize, usize, usize, usize, usize)> = std::collections::HashMap::new();
     let mut peak_snapshot: Option<(f64, f64, f64, f64, f64, f64)> = None;
 
     let mut had_any_entry = false;
@@ -141,25 +145,40 @@ fn scan_session(path: &Path, by_provider: &mut BTreeMap<String, ProviderStats>) 
                 thinking_chars = 0;
                 thinking_sig_chars = 0;
                 user_chars = 0;
-                entry_tr_sizes.clear();
+                entry_chars.clear();
             }
             "context_edit" => {
                 seen_edit_since_usage = true;
                 if let Some(tid) = entry.get("targetId").and_then(Value::as_str)
-                    && let Some((was_big, old_len)) = entry_tr_sizes.remove(tid)
+                    && let Some((tc, tb, ts, at, th, sig, us)) = entry_chars.remove(tid)
                 {
-                    if was_big {
-                        tr_big_chars = tr_big_chars.saturating_sub(old_len);
-                    } else {
-                        tr_small_chars = tr_small_chars.saturating_sub(old_len);
-                    }
+                    toolcall_chars = toolcall_chars.saturating_sub(tc);
+                    tr_big_chars = tr_big_chars.saturating_sub(tb);
+                    tr_small_chars = tr_small_chars.saturating_sub(ts);
+                    asst_text_chars = asst_text_chars.saturating_sub(at);
+                    thinking_chars = thinking_chars.saturating_sub(th);
+                    thinking_sig_chars = thinking_sig_chars.saturating_sub(sig);
+                    user_chars = user_chars.saturating_sub(us);
                     let new_len = entry
                         .pointer("/replacement/content")
                         .map_or(0, |c| c.to_string().len());
                     if new_len > 0 {
-                        let is_big = new_len >= BIG_RESULT_CHARS;
-                        if is_big { tr_big_chars += new_len; } else { tr_small_chars += new_len; }
-                        entry_tr_sizes.insert(tid.to_string(), (is_big, new_len));
+                        let next = if us > 0 {
+                            user_chars += new_len;
+                            (0, 0, 0, 0, 0, 0, new_len)
+                        } else if tb > 0 || ts > 0 {
+                            if new_len >= BIG_RESULT_CHARS {
+                                tr_big_chars += new_len;
+                                (0, new_len, 0, 0, 0, 0, 0)
+                            } else {
+                                tr_small_chars += new_len;
+                                (0, 0, new_len, 0, 0, 0, 0)
+                            }
+                        } else {
+                            asst_text_chars += new_len;
+                            (0, 0, 0, new_len, 0, 0, 0)
+                        };
+                        entry_chars.insert(tid.to_string(), next);
                     }
                 }
             }
@@ -170,6 +189,8 @@ fn scan_session(path: &Path, by_provider: &mut BTreeMap<String, ProviderStats>) 
                 {
                     let stats = by_provider.entry(provider.clone()).or_default();
                     stats.prunes += 1;
+                    stats.prune_spans += data.get("condensedSpans").and_then(Value::as_u64).unwrap_or(0);
+                    stats.prune_span_steps += data.get("condensedSteps").and_then(Value::as_u64).unwrap_or(0);
                     stats.prune_dropped += data.get("dropped").and_then(Value::as_u64).unwrap_or(0);
                     stats.prune_noted += data.get("noted").and_then(Value::as_u64).unwrap_or(0);
                     stats.prune_calls_trimmed += data.get("toolCallsTrimmed").and_then(Value::as_u64).unwrap_or(0);
@@ -245,18 +266,26 @@ fn scan_session(path: &Path, by_provider: &mut BTreeMap<String, ProviderStats>) 
                     } else {
                         pending_meter = None;
                     }
+                    let (mut e_tc, mut e_at, mut e_th, mut e_sig) = (0usize, 0usize, 0usize, 0usize);
                     for block in msg.get("content").and_then(Value::as_array).into_iter().flatten() {
                         match block.get("type").and_then(Value::as_str).unwrap_or_default() {
-                            "text" => asst_text_chars += block.get("text").and_then(Value::as_str).map_or(0, str::len),
+                            "text" => e_at += block.get("text").and_then(Value::as_str).map_or(0, str::len),
                             "thinking" => {
-                                thinking_chars += block.get("thinking").and_then(Value::as_str).map_or(0, str::len);
-                                thinking_sig_chars += block.get("thinkingSignature").and_then(Value::as_str).map_or(0, str::len);
+                                e_th += block.get("thinking").and_then(Value::as_str).map_or(0, str::len);
+                                e_sig += block.get("thinkingSignature").and_then(Value::as_str).map_or(0, str::len);
                             }
                             "toolCall" => {
-                                toolcall_chars += block.get("arguments").map_or(0, |a| a.to_string().len());
+                                e_tc += block.get("arguments").map_or(0, |a| a.to_string().len());
                             }
                             _ => {}
                         }
+                    }
+                    toolcall_chars += e_tc;
+                    asst_text_chars += e_at;
+                    thinking_chars += e_th;
+                    thinking_sig_chars += e_sig;
+                    if let Some(id) = entry.get("id").and_then(Value::as_str) {
+                        entry_chars.insert(id.to_string(), (e_tc, 0, 0, e_at, e_th, e_sig, 0));
                     }
                 } else if role == "toolResult" {
                     let mut len = 0usize;
@@ -276,13 +305,17 @@ fn scan_session(path: &Path, by_provider: &mut BTreeMap<String, ProviderStats>) 
                         tr_small_chars += len;
                     }
                     if let Some(id) = entry.get("id").and_then(Value::as_str) {
-                        entry_tr_sizes.insert(id.to_string(), (is_big, len));
+                        entry_chars.insert(id.to_string(), (0, if is_big { len } else { 0 }, if is_big { 0 } else { len }, 0, 0, 0, 0));
                     }
                     if let Some(mt) = meter_tok {
                         pending_meter = Some((mt, seen_edit_since_usage));
                     }
                 } else if role == "user" {
-                    user_chars += msg.get("content").map_or(0, |c| c.to_string().len());
+                    let ulen = msg.get("content").map_or(0, |c| c.to_string().len());
+                    user_chars += ulen;
+                    if let Some(id) = entry.get("id").and_then(Value::as_str) {
+                        entry_chars.insert(id.to_string(), (0, 0, 0, 0, 0, 0, ulen));
+                    }
                 }
             }
             _ => {}
@@ -353,6 +386,8 @@ pub fn report(agent_dir: &Path, args: &[String]) -> String {
                     "sessionsGe150k": s.sessions_ge_150k,
                     "sessionsGe300k": s.sessions_ge_300k,
                     "prunes": s.prunes,
+                    "pruneCondensedSpans": s.prune_spans,
+                    "pruneCondensedSteps": s.prune_span_steps,
                     "pruneDropped": s.prune_dropped,
                     "pruneNoted": s.prune_noted,
                     "pruneToolCallsTrimmed": s.prune_calls_trimmed,
@@ -385,11 +420,13 @@ pub fn report(agent_dir: &Path, args: &[String]) -> String {
     }
     for (prov, s) in &by_provider {
         out.push_str(&format!(
-            "\n{prov}: {} sessions (>=150k: {}, >=300k: {}) · prunes: {} (drop {}, note {}, calls {}) · curate: {} ok / {} err · compactions: {}\n",
+            "\n{prov}: {} sessions (>=150k: {}, >=300k: {}) · prunes: {} (spans {} / {}t, drop {}, note {}, calls {}) · curate: {} ok / {} err · compactions: {}\n",
             s.sessions,
             s.sessions_ge_150k,
             s.sessions_ge_300k,
             s.prunes,
+            s.prune_spans,
+            s.prune_span_steps,
             s.prune_dropped,
             s.prune_noted,
             s.prune_calls_trimmed,

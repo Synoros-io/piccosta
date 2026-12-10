@@ -19,6 +19,10 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWr
 const PROTOCOL_VERSION: &str = "2025-11-25";
 // The name an ACP agent knows this server by.
 const SERVER: &str = "piccosta";
+// Set by read-only warm maintenance spawns (`agy::curate` / `agy::summarize`) so `piccosta mcp`
+// still serves `tools/list` verbatim (preserving prompt cache) while unconditionally refusing
+// every `tools/call` before touching the session socket.
+pub const DENY_ALL_ENV: &str = "PICCOSTA_MCP_DENY_ALL";
 // Claude Code keeps a tool result over 50,000 characters out of the conversation (a preview and a
 // file path instead) unless the tool raises that ceiling, up to 500,000. pi cuts read and bash at
 // 50 KB, so every tool declares the maximum and pi's results arrive whole (2.1.300's tool-result
@@ -119,6 +123,9 @@ pub async fn serve(file: Option<PathBuf>) -> Result<(), String> {
                     None => Ok(json!({"tools": []})),
                 },
                 // Keep the call's slot until its answer goes out, not just until the tool is done.
+                "tools/call" if std::env::var_os(DENY_ALL_ENV).is_some_and(|v| v == "1") => {
+                    Ok(result(&[Content::text("Tool execution is disabled during read-only maintenance.")], true))
+                }
                 "tools/call" => match file.clone() {
                     None => Ok(result(&[Content::text("No piccosta session is bound to this MCP server.")], true)),
                     Some(file) => match permits.clone().try_acquire_owned() {

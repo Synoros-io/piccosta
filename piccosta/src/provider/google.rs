@@ -55,7 +55,14 @@ fn build_body(request: &Request<'_>) -> Result<Value, String> {
             }
             Message::User(user) => ("user", user.content.clone().into_blocks().iter().filter_map(input_part).collect::<Vec<_>>()),
             Message::Assistant(assistant) => {
-                ("model", assistant.content.iter().filter_map(|block| assistant_part(block, transform::is_same_model(assistant, model))).collect())
+                let same = transform::is_same_model(assistant, model);
+                let parts = assistant
+                    .content
+                    .iter()
+                    .filter(|block| !(assistant.prefix_altered && matches!(block, Content::Thinking { .. })))
+                    .filter_map(|block| assistant_part(block, same))
+                    .collect();
+                ("model", parts)
             }
             Message::ToolResult(result) => {
                 let text = result
@@ -83,7 +90,13 @@ fn build_body(request: &Request<'_>) -> Result<Value, String> {
             }
         };
         if !parts.is_empty() {
-            contents.push(json!({"role":role,"parts":parts}));
+            if let Some(last) = contents.last_mut().filter(|last| last["role"] == role)
+                && let Some(arr) = last["parts"].as_array_mut()
+            {
+                arr.extend(parts);
+            } else {
+                contents.push(json!({"role":role,"parts":parts}));
+            }
         }
     }
     let estimated_max = estimate::max_output_tokens(model.context_window, model.max_tokens, &resolved);

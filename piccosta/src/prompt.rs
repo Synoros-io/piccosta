@@ -246,10 +246,12 @@ pub struct PromptInputs<'a> {
 // The rules: each tool's guidelines in tool order, then piccosta's own, each once.
 fn rules(tools: &[Arc<dyn Tool>]) -> String {
     let mut rules: Vec<&str> = Vec::new();
-    let verify = "Read the code and files a change touches before you make it, and don't guess at what you haven't read. Check your work by running it, say what you checked and what you didn't, and finish the task: don't stop at the first answer that looks right, and when something fails, find out why. What a tool, subagent or other session reports is unchecked until you've checked it";
+    let landscape = "Before planning or building non-trivial work, check what already exists in the repo and open-source/research landscape — reusing, porting, or building on the best proven implementation beats reinventing from scratch";
+    let verify = "Read the code and files a change touches before you make it, and don't guess at what you haven't read. Check your work by running it (and run a small end-to-end tracer before reporting benchmark or experiment numbers), say what you checked and what you didn't, and finish the task: don't stop at the first answer that looks right, and when a run works but the metric doesn't move, stop and measure the simplest thing the design implies. What a tool, subagent or other session reports is unchecked until you've checked it";
+    let minimal = "Write minimal, clean, idiomatic code with no hardcoded paths, hosts, ports, or secrets; batch independent tool calls in parallel rather than one at a time";
     let talk = "Talk to the user as you work: before a run of tool calls say in a sentence what you're doing, after it what you found, and when they write mid-task, answer them first";
     let files = "Don't create stray markdown files (NOTES.md, PLAN.md, REPORT.md, SUMMARY.md, HANDOFF.md) unless asked — put findings and plans in your reply, and follow the repo's doc contract (AGENTS.md, direction.md, ledger.md, archive/). Delete temporary files before finishing";
-    for rule in tools.iter().flat_map(|tool| tool.prompt_guidelines().iter().copied()).chain([verify, talk, files]) {
+    for rule in tools.iter().flat_map(|tool| tool.prompt_guidelines().iter().copied()).chain([landscape, verify, minimal, talk, files]) {
         if !rules.contains(&rule) {
             rules.push(rule);
         }

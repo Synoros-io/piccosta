@@ -98,7 +98,15 @@ fn build_body(request: &Request<'_>) -> Value {
             }
         };
         if !blocks.is_empty() {
-            turns.push(json!({"role":role, "content":blocks}));
+            // Merge adjacent same-role turns (`assistant` or `user`, e.g. after span condensing or
+            // when a thinking-only `prefix_altered` assistant is stripped) for strict alternation.
+            if let Some(last) = turns.last_mut().filter(|last| last["role"] == role)
+                && let Some(arr) = last["content"].as_array_mut()
+            {
+                arr.extend(blocks);
+            } else {
+                turns.push(json!({"role":role, "content":blocks}));
+            }
         }
     }
     let tools: Vec<_> =

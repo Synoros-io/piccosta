@@ -54,13 +54,15 @@ pub fn check(session: &Session, id: &str, current: &AssistantMessage, bridge: Op
     }
     // Walk back to the last response that had a context (one stopped before any usage came has
     // none), noting what came between.
-    let (mut compacted, mut prompt_changed) = (false, false);
+    let (mut compacted, mut pruned, mut context_edited, mut prompt_changed) = (false, false, false, false);
     let mut parent = entry.parent_id();
     let previous = loop {
         let entry = session.entry(parent?)?;
         match entry {
             SessionEntry::Message { message: AgentMessage::Assistant(previous), .. } if context(previous) > 0 => break previous,
             SessionEntry::Compaction { .. } => compacted = true,
+            SessionEntry::Custom { custom_type, .. } if custom_type == crate::prune::RECORD_TYPE => pruned = true,
+            SessionEntry::ContextEdit { .. } => context_edited = true,
             SessionEntry::Message { message: AgentMessage::System(_), .. } => prompt_changed = true,
             _ => {}
         }
@@ -76,6 +78,10 @@ pub fn check(session: &Session, id: &str, current: &AssistantMessage, bridge: Op
         ("compaction", None)
     } else if (&previous.provider, &previous.model) != (&current.provider, &current.model) {
         ("model change", None)
+    } else if pruned {
+        ("prune", None)
+    } else if context_edited {
+        ("context edit", None)
     } else if prompt_changed {
         ("prompt change", None)
     } else if bridged && gap_ms > crate::provider::claude::hold_time().as_millis() as i64 {

@@ -31,6 +31,9 @@ pub const API: &str = "agy-stream";
 pub const SIDECAR_SUFFIX: &str = ".agy.json";
 pub const HOOK_SUFFIX: &str = ".agy-hook.json";
 pub const DEFAULT_COMPACT_AT: u64 = 320_000;
+// Hard upper bound for agy-stream compaction/rotation so a global 500k compactAt for 1M native
+// models never lets any agy model walk into agy's internal ~400k auto-wipe.
+pub const MAX_SAFE_COMPACT_AT: u64 = 360_000;
 pub const MCP_BRIDGE_ENV: &str = "PICCOSTA_MCP_BRIDGE";
 pub const MCP_SESSION_ENV: &str = "PICCOSTA_SESSION_FILE";
 pub const HOOK_FILE_ENV: &str = "PICCOSTA_AGY_HOOK_FILE";
@@ -1092,24 +1095,55 @@ fn render_migration_history_inner(messages: &[Message], range_start: usize, live
     }
     const INTRO: &str = "[Continuing a piccosta session in a fresh agy conversation. Earlier conversation history follows; continue seamlessly from the user's message.]";
     let mut budget = max_bytes.saturating_sub(INTRO.len() + 4);
-    let mut leading_summary: Option<String> = None;
+    let mut leading_pinned: Vec<String> = Vec::new();
     let mut summary_truncated = false;
-    let start_idx = if entries[0].contains(crate::message::COMPACTION_SUMMARY_PREFIX) {
-        let cap = (budget / 3).min(32_000);
-        let kept = if entries[0].len() > cap {
-            summary_truncated = true;
-            let cut = truncate_utf8_bytes(&entries[0], cap.saturating_sub(32));
-            format!("{cut}\n[earlier summary truncated]")
-        } else {
-            entries[0].clone()
-        };
-        budget = budget.saturating_sub(kept.len() + 2);
-        leading_summary = Some(kept);
-        1
-    } else {
-        0
+    let mut pin_budget = (budget / 2).min(48_000);
+    const CONDENSED_ACK: &str = "Acknowledged. Continuing from the condensed state above.";
+    let is_pinned_chapter = |item: &str| -> bool {
+        let body = item
+            .strip_prefix("### User\n")
+            .or_else(|| item.strip_prefix("### Assistant\n"))
+            .unwrap_or(item)
+            .trim_start();
+        body.starts_with(crate::message::COMPACTION_SUMMARY_PREFIX)
+            || body.starts_with("[condensed ")
     };
-    let tail_entries = &entries[start_idx..];
+    let is_condensed_ack = |item: &str| -> bool {
+        item.strip_prefix("### Assistant\n").is_some_and(|b| b.trim() == CONDENSED_ACK)
+    };
+    // Pin EVERY summary / `[condensed ...]` chapter across the history (by prefix-anchored match,
+    // never substring matching inside ordinary prose, and without stopping at intervening turns)
+    // while dropping synthetic condensed-span ack lines and preserving remaining turns as tail.
+    let mut tail_vec: Vec<String> = Vec::with_capacity(entries.len());
+    let mut prev_was_pinned = false;
+    for item in &entries {
+        if prev_was_pinned && is_condensed_ack(item) {
+            prev_was_pinned = false;
+            continue;
+        }
+        if is_pinned_chapter(item) {
+            prev_was_pinned = true;
+            if pin_budget >= 256 {
+                let kept = if item.len() > pin_budget {
+                    summary_truncated = true;
+                    let cut = truncate_utf8_bytes(item, pin_budget.saturating_sub(32));
+                    format!("{cut}\n[earlier summary truncated]")
+                } else {
+                    item.clone()
+                };
+                let used_pin = kept.len() + 2;
+                pin_budget = pin_budget.saturating_sub(used_pin);
+                budget = budget.saturating_sub(used_pin);
+                leading_pinned.push(kept);
+            } else {
+                summary_truncated = true;
+            }
+            continue;
+        }
+        prev_was_pinned = false;
+        tail_vec.push(item.clone());
+    }
+    let tail_entries = &tail_vec[..];
     let mut kept_rev: Vec<String> = Vec::new();
     let mut used = 0usize;
     let mut omitted = 0usize;
@@ -1142,7 +1176,10 @@ fn render_migration_history_inner(messages: &[Message], range_start: usize, live
         let mut user_lines: Vec<String> = Vec::new();
         let mut user_bytes = USER_HEADER.len() + 2;
         for entry in &tail_entries[..omitted] {
-            if let Some(body) = entry.strip_prefix("### User\n") {
+            let recovered = entry
+                .strip_prefix("### User\n")
+                .or_else(|| entry.contains("[condensed ").then(|| entry.strip_prefix("### Assistant\n").unwrap_or(entry.as_str())));
+            if let Some(body) = recovered {
                 let body = body.trim();
                 if body.is_empty() { continue; }
                 let clipped = if body.len() > 1_200 {
@@ -1177,9 +1214,7 @@ fn render_migration_history_inner(messages: &[Message], range_start: usize, live
         }
     }
     let mut parts = vec![INTRO.to_string()];
-    if let Some(summary) = leading_summary {
-        parts.push(summary);
-    }
+    parts.extend(leading_pinned);
     if let Some(users) = preserved_users {
         parts.push(users);
     }
@@ -1408,10 +1443,20 @@ fn spawn_agy_child(
     let (program, base_args) = base_command(request.provider_config);
     let mut cmd = Command::new(&program);
     let isolated = matches!(conversation, Conversation::Summary(_));
+    let warm_isolated = matches!(conversation, Conversation::Summary(Some(_)));
     if isolated {
         validate_summary_args(request.provider_config)?;
-        cmd.args(["-p=", "--mode", "plan", "--sandbox", "--settings",
-            r#"{"permissions":{"deny":["command(*)","unsandboxed(*)","write_file(*)","read_file(*)","read_url(*)","execute_url(*)","mcp(*)"]}}"#]);
+        const DENY_ALL_TOOLS: &str = r#"{"permissions":{"deny":["command(*)","unsandboxed(*)","write_file(*)","read_file(*)","read_url(*)","execute_url(*)","mcp(*)"]}}"#;
+        if warm_isolated {
+            // Warm `--conversation <old_id>` maintenance: match the live conversation's exact mode
+            // (no `-p=`, `--mode plan`, or `--sandbox`, all of which alter agy's system prompt and
+            // bust 100% of the prompt cache — empirically verified 0% -> 88%+ on gemini-4-hydrogen),
+            // while denying every tool at agy's permission layer (`--settings deny`) AND aborting
+            // immediately on any tool event in `run_isolated_maintenance`.
+            cmd.args(["--settings", DENY_ALL_TOOLS]);
+        } else {
+            cmd.args(["-p=", "--mode", "plan", "--sandbox", "--settings", DENY_ALL_TOOLS]);
+        }
     } else { cmd.args(base_args); }
     cmd.args(["--input-format", "stream-json", "--output-format", "stream-json"]);
     cmd.args(["--model", &request.model.id]);
@@ -1424,21 +1469,34 @@ fn spawn_agy_child(
         }
         _ => {}
     }
+    // Match the live conversation's standard `--dangerously-skip-permissions` flag on warm
+    // `--conversation <old_id>` maintenance so `agy`'s system prompt stays token-for-token
+    // identical (empirically verified: omitting yolo busts 100% of cache, while `--yolo --settings
+    // deny` preserves ~88-99% cache AND blocks all tools `tools=[]`). Never pass unvalidated custom
+    // `yolo_args` into maintenance, and never pass yolo on cold fallback (`!warm_isolated`).
     if !isolated && request.yolo {
         if let Some(yolo_args) = request.provider_config.map(|c| &c.yolo_args).filter(|a| !a.is_empty()) {
             cmd.args(yolo_args);
         } else {
             cmd.arg("--dangerously-skip-permissions");
         }
+    } else if warm_isolated && request.yolo {
+        cmd.arg("--dangerously-skip-permissions");
     }
     cmd.current_dir(request.cwd);
     for var in STRIP_ENV {
         cmd.env_remove(var);
     }
-    if !isolated && let Some(session_file) = request.session_file {
+    cmd.env_remove(crate::mcp::DENY_ALL_ENV);
+    if (!isolated || warm_isolated) && let Some(session_file) = request.session_file {
         let abs = fs::canonicalize(session_file).unwrap_or_else(|_| session_file.to_path_buf());
         cmd.env(MCP_BRIDGE_ENV, "1");
         cmd.env(MCP_SESSION_ENV, abs);
+        if warm_isolated {
+            // Independent piccosta-side MCP gate: `piccosta mcp` still serves `tools/list`
+            // verbatim (preserving cache) while unconditionally refusing every `tools/call`.
+            cmd.env(crate::mcp::DENY_ALL_ENV, "1");
+        }
     } else {
         cmd.env_remove(MCP_BRIDGE_ENV);
         cmd.env_remove(MCP_SESSION_ENV);
@@ -2147,7 +2205,8 @@ async fn run_isolated_maintenance(
         }
     };
     let input = json!({"event":"user", "message":{"content":text}});
-    let mut reducer = TurnReducer::new(Uuid::now_v7().to_string(), warm_conv, false, request.model.context_window);
+    let allow_warm_yolo = warm_conv.is_some() && request.yolo;
+    let mut reducer = TurnReducer::new(Uuid::now_v7().to_string(), warm_conv, allow_warm_yolo, request.model.context_window);
     let read = async {
         child.write(&input).await?;
         child.stdin.take();
@@ -2190,18 +2249,75 @@ fn cold_maintenance_effort(request: &Request<'_>) -> Option<String> {
     }
 }
 
-// Isolated Tier 1 `curate` pass for agy-stream: runs in read-only sandboxed plan mode on a cold
-// isolated process (no live cache to invalidate), delivering the full transcript via chunked
-// PreInvocation steps.
+// Retire and return the session's active warm agy conversation id when it matches `history`
+// (`record.prints` and `record.tool_results_hash`), so read-only maintenance (sync `curate` or
+// `summarize`) runs warm on `--conversation <old_id>` with 99% cache hit before rotating to a
+// fresh conversation. Retiring `old_id` from the sidecar first guarantees a cancelled or failed
+// maintenance call can never pollute the next live turn.
+async fn take_warm_conversation(request: &Request<'_>, history: &[Message]) -> Option<String> {
+    // Only run warm maintenance when provider `yolo_args` is default or exact
+    // `["--dangerously-skip-permissions"]`; custom wrappers fall back to cold sandboxed isolation.
+    if request.yolo
+        && let Some(yolo_args) = request.provider_config.map(|c| c.yolo_args.as_slice()).filter(|a| !a.is_empty())
+        && yolo_args != ["--dangerously-skip-permissions"]
+    {
+        return None;
+    }
+    let provider_key = provider_identity(&request.model.provider, request.provider_config);
+    let entry = request.session_id.map(slot_for)?;
+    let mut slot = entry.slot.lock().await;
+    let rec = load(&entry.memory, request.session_file).ok()?;
+    if rec.conversation_id.is_empty()
+        || rec.provider_key != provider_key
+        || rec.in_flight.is_some()
+        || rec.seed.is_some()
+        || rec.pending_rotation.is_some()
+        || !rec.warm_summary_safe
+        || rec.tool_results_hash.is_empty()
+    {
+        return None;
+    }
+    let protected: HashSet<&str> = rec.prints.iter().map(String::as_str).collect();
+    let current_prints = canonical_history_prints(history, &protected);
+    let current_tools_hash = tool_results_hash(history);
+    if current_prints != rec.prints || current_tools_hash != rec.tool_results_hash {
+        return None;
+    }
+    slot.close_live().await;
+    let mut rec = rec;
+    let old_id = std::mem::take(&mut rec.conversation_id);
+    rec.prints.clear();
+    rec.tool_results_hash.clear();
+    rec.warm_summary_safe = false;
+    rec.used = None;
+    rec.system_prompt_hash.clear();
+    rec.compacted = false;
+    persist(&entry.memory, request.session_file, &rec).ok().map(|()| old_id)
+}
+
+// Isolated Tier 1 `curate` pass for agy-stream: prefers running WARM on `--conversation <old_id>`
+// (preserving `effective_effort` for ~99% cache hit right before rotation discards `<old_id>`),
+// falling back to a cold `low`-effort isolated pass with chunked PreInvocation history when no
+// matching warm conversation exists.
 pub(crate) async fn curate(request: &Request<'_>) -> Result<AssistantMessage, String> {
-    let effort = cold_maintenance_effort(request);
-    check_dispatch_filter(request, effort.as_deref())?;
     validate_summary_args(request.provider_config)?;
     if request.cancel.is_cancelled() { return Err("Curation cancelled".into()); }
     let Some((Message::User(prompt_user), history)) = request.messages.split_last() else {
         return Err("Curation request missing prompt message".into());
     };
     let instructions = prompt_user.content.text();
+    let warm_conv = if instructions.len() <= AGY_SAFE_PROMPT_BYTES {
+        take_warm_conversation(request, history).await
+    } else {
+        None
+    };
+    if warm_conv.is_some() {
+        let effort = effective_effort(request);
+        check_dispatch_filter(request, effort.as_deref())?;
+        return run_isolated_maintenance(request, warm_conv, Vec::new(), instructions, effort, "Curation").await;
+    }
+    let effort = cold_maintenance_effort(request);
+    check_dispatch_filter(request, effort.as_deref())?;
     let use_hook = uses_real_agy(request.provider_config) && ensure_agy_hook_registered();
     if use_hook {
         let mut hook_steps = Vec::new();
@@ -2257,52 +2373,7 @@ pub(crate) async fn summarize(
         return Err("Compaction instructions exceed agy's 192,000-byte single-message limit.".into());
     }
 
-    let provider_key = provider_identity(&request.model.provider, request.provider_config);
-    let entry = request.session_id.map(slot_for);
-    // When this session already has a warm agy conversation matching the exact current branch
-    // (`record.prints` and `record.tool_results_hash`), summarize directly on `--conversation <old_id>`
-    // in read-only sandboxed plan mode BEFORE rotating. Retire `old_id` from the sidecar BEFORE
-    // writing the summary prompt so a cancelled, crashed, or rejected compaction can NEVER pollute
-    // the next live turn.
-    let warm_conv = if let Some(entry) = &entry {
-        let mut slot = entry.slot.lock().await;
-        let rec = load(&entry.memory, request.session_file).ok();
-        let eligible = rec.and_then(|r| {
-            if r.conversation_id.is_empty()
-                || r.provider_key != provider_key
-                || r.in_flight.is_some()
-                || r.seed.is_some()
-                || r.pending_rotation.is_some()
-                || !r.warm_summary_safe
-                || r.tool_results_hash.is_empty()
-            {
-                return None;
-            }
-            let protected: HashSet<&str> = r.prints.iter().map(String::as_str).collect();
-            let current_prints = canonical_history_prints(current_messages, &protected);
-            let current_tools_hash = tool_results_hash(current_messages);
-            (current_prints == r.prints && current_tools_hash == r.tool_results_hash).then_some(r)
-        });
-        if let Some(mut rec) = eligible {
-            slot.close_live().await;
-            let old_id = std::mem::take(&mut rec.conversation_id);
-            rec.prints.clear();
-            rec.tool_results_hash.clear();
-            rec.warm_summary_safe = false;
-            rec.used = None;
-            rec.system_prompt_hash.clear();
-            rec.compacted = false;
-            if persist(&entry.memory, request.session_file, &rec).is_ok() {
-                Some(old_id)
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let warm_conv = take_warm_conversation(request, current_messages).await;
 
     let use_hook = uses_real_agy(request.provider_config) && ensure_agy_hook_registered();
     if warm_conv.is_some() {

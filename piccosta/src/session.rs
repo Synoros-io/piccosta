@@ -881,6 +881,79 @@ impl Session {
         Ok(id)
     }
 
+    // Append a sequence of entries in a single buffered write so a multi-entry context edit batch
+    // (such as Span/Phase Condensing) does not leave omissions on disk without their replacement note.
+    // Allocate `count` parent-linked EntryBases starting from the current leaf, for `append_batch`.
+    pub fn next_bases(&self, count: usize) -> Vec<EntryBase> {
+        let mut bases = Vec::with_capacity(count);
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::with_capacity(count);
+        let mut parent_id = self.leaf_id.clone();
+        let timestamp = clock::iso_from_ms(clock::now_ms());
+        for _ in 0..count {
+            let mut id = self.new_entry_id();
+            while !seen.insert(id.clone()) {
+                id = self.new_entry_id();
+            }
+            bases.push(EntryBase { id: id.clone(), parent_id, timestamp: timestamp.clone() });
+            parent_id = Some(id);
+        }
+        bases
+    }
+
+    pub fn append_batch(&mut self, entries: Vec<SessionEntry>) -> io::Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        if let Some(path) = &self.file {
+            let mut buf = String::new();
+            for entry in &entries {
+                buf.push_str(&serde_json::to_string(entry).map_err(io::Error::other)?);
+                buf.push('\n');
+            }
+            if !self.flushed {
+                let any_conv = self.has_conversation()
+                    || entries.iter().any(|e| {
+                        matches!(e, SessionEntry::Message { message: AgentMessage::User(_) | AgentMessage::Assistant(_), .. })
+                            || matches!(e, SessionEntry::Custom { custom_type, .. } if custom_type == QUEUED_TYPE)
+                    });
+                if any_conv {
+                    if let Some(dir) = path.parent() {
+                        fs::create_dir_all(dir)?;
+                    }
+                    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+                    let text = self.whole_file_text() + &buf;
+                    if let Err(error) = file.write_all(text.as_bytes()) {
+                        fs::remove_file(path)?;
+                        return Err(error);
+                    }
+                    self.flushed = true;
+                }
+            } else {
+                let mut file = OpenOptions::new().read(true).append(true).open(path)?;
+                let length = file.metadata()?.len();
+                let prefix = if length > 0 {
+                    use std::io::{Read, Seek, SeekFrom};
+                    file.seek(SeekFrom::End(-1))?;
+                    let mut last = [0u8; 1];
+                    file.read_exact(&mut last)?;
+                    if last[0] == b'\n' { "" } else { "\n" }
+                } else {
+                    ""
+                };
+                if prefix.is_empty() {
+                    file.write_all(buf.as_bytes())?;
+                } else {
+                    let combined = format!("{prefix}{buf}");
+                    file.write_all(combined.as_bytes())?;
+                }
+            }
+        }
+        for entry in entries {
+            self.index_entry(entry);
+        }
+        Ok(())
+    }
+
     // Append a message entry. Compaction and branch summaries have their own entry types and
     // don't come through here.
     pub fn append_message(&mut self, message: AgentMessage) -> io::Result<String> {
@@ -1635,18 +1708,35 @@ fn apply_replacement(message: AgentMessage, replacement: &ContextReplacement) ->
     match message {
         AgentMessage::User(mut user) => {
             if let Some(content) = as_text_or_blocks(&replacement.content) {
+                // Curator-condensed phase notes anchored on an older user slot must carry harness
+                // provenance (`<piccosta-notice source="prune-condense">`) rather than impersonating
+                // raw human user input on the wire.
+                if content.text().trim_start().starts_with("[condensed ") {
+                    user.harness_notice = true;
+                    user.origin = crate::message::InputOrigin::Harness { name: "prune-condense".into() };
+                }
                 user.content = content;
             }
             AgentMessage::User(user)
         }
         AgentMessage::Custom(mut custom) => {
             if let Some(content) = as_text_or_blocks(&replacement.content) {
+                if content.text().trim_start().starts_with("[condensed ") {
+                    custom.custom_type = "prune-condense".into();
+                    custom.origin = crate::message::InputOrigin::Harness { name: "prune-condense".into() };
+                }
                 custom.content = content;
             }
             AgentMessage::Custom(custom)
         }
         AgentMessage::Assistant(mut assistant) => {
             if let Some(content) = as_blocks(&replacement.content) {
+                if content.first().is_some_and(|b| matches!(b, Content::Text { text, .. } if text.trim_start().starts_with("[condensed ")))
+                    && matches!(assistant.stop_reason, crate::message::StopReason::Error | crate::message::StopReason::Aborted)
+                {
+                    assistant.stop_reason = crate::message::StopReason::Stop;
+                    assistant.error_message = None;
+                }
                 assistant.content = content;
             }
             AgentMessage::Assistant(assistant)

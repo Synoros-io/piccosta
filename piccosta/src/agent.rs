@@ -350,20 +350,28 @@ pub struct AgentConfig {
     pub claim: Option<crate::runtime::Claim>,
 }
 
+// Maximum new context growth (`(now - snapshot) / threshold`) tolerated before a `curate-bg`
+// draft is treated as stale. When `curate-bg` runs while the user reads/types, drift is 0 and
+// it commits instantaneously; when large tool turns pile on mid-flight (>15% drift), discard the
+// stale draft instead of busting cache while leaving a giant unpruned tail behind.
+const BG_CURATE_MAX_DRIFT_SHARE: f64 = 0.15;
+
 struct BackgroundPrune {
     generation: u64,
     model_key: String,
+    snapshot_tokens: u64,
+    model_requested: bool,
+    groups: Vec<crate::prune::TurnGroup>,
     candidates: Vec<crate::prune::Candidate>,
     cancel: CancellationToken,
     receiver: Option<tokio::sync::oneshot::Receiver<AssistantMessage>>,
-    task: tokio::task::JoinHandle<()>,
-    finished: Option<Result<Vec<crate::prune::PlannedEdit>, String>>,
+    finished: Option<Result<crate::prune::PlannedBatch, String>>,
+    _task: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for BackgroundPrune {
     fn drop(&mut self) {
         self.cancel.cancel();
-        self.task.abort();
     }
 }
 
@@ -1434,7 +1442,11 @@ impl Agent {
             }
             (self.emit)(&Event::TurnEnd { message: AgentMessage::Assistant(assistant.clone()), tool_results: results });
             self.collect_background_prune()?;
-            self.maybe_start_background_curate(&assistant).await;
+            if let Some(focus) = self.config.tool_shared.context.take_compact_request() {
+                self.start_background_curate(&assistant, focus, true).await;
+            } else {
+                self.maybe_start_background_curate(&assistant).await;
+            }
 
             // The call loop guard: the same call with the same result again and again ends the run,
             // with a note to the user and the model saying which.
@@ -1924,10 +1936,25 @@ impl Agent {
         if provider::is_external_agent(&self.config.model.api) {
             // Agy reports a context size per step. Its accumulated billable input for the
             // whole turn is not the live conversation size. Skip pre-turn threshold compaction
-            // right after an aborted turn so a user who pressed Esc to steer gets an immediate
-            // answer before compaction runs after a completed turn.
+            // right after an aborted turn (Esc steer) or when this assistant turn was already
+            // pruned/rotated (`pruned_after`), otherwise the next pre-turn check re-sees the same
+            // stale `used` and fires a duplicate `verbatim-rotate`.
+            let agy_after: &[&SessionEntry] = match entry_id.and_then(|id| branch.iter().position(|entry| entry.id() == id)) {
+                Some(index) => &branch[index + 1..],
+                None => &[],
+            };
+            // Only suppress re-evaluation after an actual Tier 1 prune or prune-diag attempt for
+            // this `used` sample (never after unrelated retry cleanup `ContextEdit`s).
+            let agy_pruned_after = agy_after.iter().any(|entry| {
+                matches!(
+                    entry,
+                    SessionEntry::Custom { custom_type, .. }
+                        if custom_type == crate::prune::RECORD_TYPE || custom_type == crate::prune::DIAG_TYPE
+                )
+            });
             if model.api == provider::agy::API && same_model && assistant.api == provider::agy::API
                 && assistant.stop_reason != StopReason::Aborted
+                && !agy_pruned_after
                 && let Some(used) = assistant.usage.reported.as_ref().and_then(|v| v["used"].as_u64())
             {
                 let compact_at = self.compact_threshold();
@@ -1960,6 +1987,13 @@ impl Agent {
             None => &[],
         };
         let edited_after = after.iter().any(|entry| matches!(entry, SessionEntry::ContextEdit { .. }));
+        let prune_attempted_after = after.iter().any(|entry| {
+            matches!(
+                entry,
+                SessionEntry::Custom { custom_type, .. }
+                    if custom_type == crate::prune::RECORD_TYPE || custom_type == crate::prune::DIAG_TYPE
+            )
+        });
         let latest_edit_of_it = after.iter().rev().find_map(|entry| match entry {
             SessionEntry::ContextEdit { target_id, replacement, .. } if Some(target_id.as_str()) == entry_id => Some(replacement),
             _ => None,
@@ -2040,35 +2074,59 @@ impl Agent {
         } else {
             None
         };
+        // If the foreground model explicitly requested a warm background fork via
+        // `context(action="compact")` and it has already finished, swap it in seamlessly now
+        // (even below `prune.at`) while keeping any newly appended tail verbatim.
+        self.collect_background_prune()?;
+        if let Some(snap_tok) = self.ready_model_requested_bg_snapshot()
+            && self.try_tier1_prune(reported, false, snap_tok.max(1)).await?
+        {
+            return Ok(false);
+        }
         if compaction::should_compact(context_tokens, context_window, settings) {
             let threshold = self.compact_threshold();
-            if self.try_tier1_prune(reported, true, threshold).await? {
+            if !prune_attempted_after && self.try_tier1_prune(reported, true, threshold).await? {
+                return Ok(false);
+            }
+            if self.cancel.is_cancelled() {
                 return Ok(false);
             }
             return self.run_auto_compaction(Reason::Threshold, false, None).await;
         }
-        // When `compaction.prune.at` sits below Tier 2 `compactAt`, run Tier 1 pruning early so
-        // bulky old tool outputs drop out well before Tier 2 summarization ever triggers.
+        // When `compaction.prune.at` sits below Tier 2 `compactAt`, apply any ready warm
+        // background curation instantaneously (0ms wait) — NEVER block the user synchronously
+        // between `prune.at` and `compactAt` on native providers. If no background job has
+        // started yet (e.g. a restored session), kick it off warm in the background and return.
         let prune_at = self.prune_threshold();
-        if settings.prune.mode != crate::config::CompactionPruneMode::Off
+        if !prune_attempted_after
+            && settings.prune.mode != crate::config::CompactionPruneMode::Off
             && prune_at > 0
             && prune_at < self.compact_threshold()
             && context_tokens > prune_at
         {
-            let elig_tokens = {
-                let projection = self.session.projection();
-                crate::prune::eligible_tokens(&projection, settings.prune)
-            };
-            let min_growth = ((prune_at as f64) * PRUNE_RETRY_GROWTH_SHARE) as u64;
-            let fresh_bg = self.prune.active.as_ref().is_some_and(|job| job.generation == self.prune.generation);
-            let should_try = fresh_bg
-                || self.prune.last_attempted_gen != Some(self.prune.generation)
-                || elig_tokens >= self.prune.last_attempted_eligible_tokens.saturating_add(min_growth);
-            if should_try && !self.try_tier1_prune(reported, true, prune_at).await? {
-                // Record the failed attempt so dialogue-heavy turns between `pruneAt` and
-                // `compactAt` don't re-run sync curate on every turn.
-                self.prune.last_attempted_gen = Some(self.prune.generation);
-                self.prune.last_attempted_eligible_tokens = elig_tokens;
+            let non_blocking_bg = settings.prune.mode == crate::config::CompactionPruneMode::Curate
+                && crate::prune::supports_background_curate(&self.config.model.api);
+            if non_blocking_bg {
+                // Commit immediately if a fresh background draft is already done; otherwise start
+                // one warm in the background (if not already running) and let the user's turn run.
+                if self.try_tier1_prune(reported, false, prune_at).await? {
+                    return Ok(false);
+                }
+                if self.prune.active.is_none() {
+                    self.maybe_start_background_curate(assistant).await;
+                }
+            } else {
+                let elig_tokens = {
+                    let projection = self.session.projection();
+                    crate::prune::eligible_tokens(&projection, settings.prune)
+                };
+                let min_growth = ((prune_at as f64) * PRUNE_RETRY_GROWTH_SHARE) as u64;
+                let should_try = self.prune.last_attempted_gen != Some(self.prune.generation)
+                    || elig_tokens >= self.prune.last_attempted_eligible_tokens.saturating_add(min_growth);
+                if should_try && !self.try_tier1_prune(reported, true, prune_at).await? {
+                    self.prune.last_attempted_gen = Some(self.prune.generation);
+                    self.prune.last_attempted_eligible_tokens = elig_tokens;
+                }
             }
         }
         Ok(false)
@@ -2097,6 +2155,10 @@ impl Agent {
     async fn compact_before_next_response(&mut self) -> Result<(), String> {
         if provider::is_external_agent(&self.config.model.api) { return Ok(()); }
         self.follow_claude_window();
+        self.collect_background_prune()?;
+        if let Some(snap_tok) = self.ready_model_requested_bg_snapshot() {
+            let _ = self.try_tier1_prune(None, false, snap_tok.max(1)).await?;
+        }
         let reply_room = if self.config.model.provider == provider::claude::PROVIDER { 0 } else { self.config.compaction.reserve_tokens };
         let context_window = self.config.model.compaction_window(reply_room);
         if context_window == 0 {
@@ -2109,10 +2171,13 @@ impl Agent {
         };
         let last_resort = CompactionSettings { compact_at: None, reserve_tokens: reply_room, ..self.config.compaction };
         if compaction::should_compact(tokens, context_window, last_resort) {
-            // Pre-send guard: accept an already-ready background draft or deterministic `auto`,
-            // never block on an oversized synchronous curator here; fall straight to fitted Tier 2.
+            // Pre-send guard: run warm-cached Tier 1 curate/auto before falling back to a full
+            // Tier 2 summary wipe (which would run a synchronous LLM call here anyway).
             let threshold = self.compact_threshold();
-            if !self.try_tier1_prune(None, false, threshold).await? {
+            if !self.try_tier1_prune(None, true, threshold).await? {
+                if self.cancel.is_cancelled() {
+                    return Ok(());
+                }
                 self.run_auto_compaction(Reason::Threshold, false, None).await?;
             }
         }
@@ -2121,11 +2186,8 @@ impl Agent {
 
     fn reset_prune(&mut self) {
         self.prune.generation = self.prune.generation.wrapping_add(1);
-        if let Some(active) = self.prune.active.take() {
-            if active.receiver.is_some() {
-                self.prune.retired.push(active);
-            }
-        }
+        self.prune.active = None;
+        self.prune.retired.clear();
         self.prune.last_attempted_gen = None;
         self.prune.last_attempted_eligible_tokens = 0;
     }
@@ -2165,9 +2227,10 @@ impl Agent {
 
     fn parse_curate_assistant(
         response: &AssistantMessage,
+        groups: &[crate::prune::TurnGroup],
         candidates: &[crate::prune::Candidate],
         max_note_chars: usize,
-    ) -> Result<Vec<crate::prune::PlannedEdit>, String> {
+    ) -> Result<crate::prune::PlannedBatch, String> {
         if matches!(response.stop_reason, StopReason::Error) {
             return Err(Self::classify_curate_error(response).into());
         }
@@ -2178,8 +2241,8 @@ impl Agent {
             return Err("curator emitted tool call".into());
         }
         let text = Self::assistant_text(response);
-        crate::prune::parse_curate_response(&text, candidates, max_note_chars)
-            .map(|plan| crate::prune::build_curate_edits(candidates, &plan))
+        crate::prune::parse_curate_response(&text, groups, candidates, max_note_chars)
+            .map(|plan| crate::prune::build_curate_plan(groups, candidates, &plan))
     }
 
     fn record_prune_usage(&mut self, response: &AssistantMessage, note: Option<String>) -> Result<(), String> {
@@ -2208,7 +2271,7 @@ impl Agent {
             match rx.try_recv() {
                 Ok(response) => {
                     active.receiver = None;
-                    let parsed = Self::parse_curate_assistant(&response, &active.candidates, max_note);
+                    let parsed = Self::parse_curate_assistant(&response, &active.groups, &active.candidates, max_note);
                     let note = parsed.as_ref().err().cloned();
                     usages.push((response, note));
                     active.finished = Some(parsed);
@@ -2242,19 +2305,49 @@ impl Agent {
         Ok(())
     }
 
+    fn ready_model_requested_bg_snapshot(&self) -> Option<u64> {
+        let model_key = format!("{}/{}", self.config.model.provider, self.config.model.id);
+        self.prune
+            .active
+            .as_ref()
+            .filter(|job| {
+                job.model_requested
+                    && job.generation == self.prune.generation
+                    && job.model_key == model_key
+                    && job.finished.is_some()
+            })
+            .map(|job| job.snapshot_tokens)
+    }
+
+    // Launch warm background curation right when context reaches `prune.at` (or `share * compactAt`
+    // if `prune.at` is unset), using the session's exact live `thinking_level` so prompt cache hits
+    // 95-99% and finishes silently while the user reads/types (zero foreground pause!).
     async fn maybe_start_background_curate(&mut self, assistant: &AssistantMessage) {
+        self.start_background_curate(assistant, None, false).await;
+    }
+
+    async fn start_background_curate(&mut self, assistant: &AssistantMessage, focus: Option<String>, forced: bool) {
         let settings = self.config.compaction;
-        if !settings.enabled
-            || settings.prune.mode != crate::config::CompactionPruneMode::Curate
-            || !crate::prune::supports_background_curate(&self.config.model.api)
-            || self.prune.active.is_some()
+        if !crate::prune::supports_background_curate(&self.config.model.api)
             || self.cancel.is_cancelled()
             || matches!(assistant.stop_reason, StopReason::Error | StopReason::Aborted | StopReason::Length)
         {
             return;
         }
-        let threshold = self.prune_threshold();
-        if threshold == 0 {
+        if !forced
+            && (!settings.enabled
+                || settings.prune.mode != crate::config::CompactionPruneMode::Curate
+                || self.prune.active.is_some())
+        {
+            return;
+        }
+        if forced && let Some(prev) = self.prune.active.take() {
+            // A fresh model-requested fork supersedes any older automatic background draft.
+            self.prune.retired.push(prev);
+        }
+        let prune_at = self.prune_threshold();
+        let compact_at = self.compact_threshold();
+        if !forced && prune_at == 0 {
             return;
         }
         let projection = self.session.projection();
@@ -2262,42 +2355,59 @@ impl Agent {
         let context_tokens = {
             let est = compaction::estimate_projected_context_tokens(&projection, &branch);
             let direct = provider::estimate::context_tokens(&assistant.usage);
-            let agy_used = (self.config.model.api == provider::agy::API)
-                .then(|| assistant.usage.reported.as_ref().and_then(|v| v["used"].as_u64()))
-                .flatten()
-                .unwrap_or(0);
-            let live = direct.max(agy_used);
-            if est.last_usage_index.is_some() && live > 0 {
-                live
+            if est.last_usage_index.is_some() && direct > 0 {
+                direct
             } else {
                 est.tokens
             }
         };
-        let breakpoint = ((threshold as f64) * settings.prune.share) as u64;
-        if context_tokens < breakpoint {
-            return;
+        if !forced {
+            // When an explicit `prune.at < compactAt` is configured (e.g. 375k / 500k), fire warm
+            // background curation right at `prune.at` rather than 85% early (prevents stale tails).
+            // When `prune.at == compactAt`, fire at `settings.prune.share * compactAt`.
+            let trigger = if prune_at < compact_at {
+                prune_at
+            } else {
+                ((compact_at as f64) * settings.prune.share) as u64
+            };
+            if context_tokens < trigger {
+                return;
+            }
         }
+        let groups = crate::prune::eligible_turn_groups(&projection, settings.prune);
         let candidates = crate::prune::eligible_candidates(&projection, settings.prune);
-        let res_tokens: u64 = candidates.iter().map(|c| c.est_tokens).sum();
-        let tc_tokens = crate::prune::eligible_toolcall_tokens(&projection, settings.prune);
-        let elig_tokens = res_tokens.saturating_add(tc_tokens);
-        let is_agy = self.config.model.api == provider::agy::API;
-        if candidates.is_empty() || (!is_agy && elig_tokens < ((threshold as f64) * 0.12) as u64) {
+        let elig_tokens = crate::prune::eligible_tokens(&projection, settings.prune);
+        let has_work = groups.len() >= crate::prune::MIN_CONDENSE_GROUPS || !candidates.is_empty();
+        if !has_work {
             return;
         }
-        if self.prune.last_attempted_gen == Some(self.prune.generation)
-            && elig_tokens < self.prune.last_attempted_eligible_tokens.saturating_add(((threshold as f64) * PRUNE_RETRY_GROWTH_SHARE) as u64)
-        {
-            return;
+        if !forced {
+            if elig_tokens < ((prune_at as f64) * 0.18) as u64 {
+                return;
+            }
+            if self.prune.last_attempted_gen == Some(self.prune.generation)
+                && elig_tokens < self.prune.last_attempted_eligible_tokens.saturating_add(((prune_at as f64) * PRUNE_RETRY_GROWTH_SHARE) as u64)
+            {
+                return;
+            }
         }
         let mut context_messages: Vec<AgentMessage> = projection.iter().flat_map(|e| e.messages.iter().cloned()).collect();
         drop(projection);
         drop(branch);
         self.clear_edited_usage(&mut context_messages);
         let mut messages = crate::message::to_model_messages(&context_messages, self.session.header().notice_token.as_deref());
-        messages.push(crate::message::Message::User(crate::prune::curate_prompt(&candidates, settings.prune)));
-        if let Some(limit) = self.config.model.max_input_tokens
-            && provider::estimate::request_estimate(&self.config.model, &messages) > limit
+        messages.push(crate::message::Message::User(crate::prune::curate_prompt_with_focus(
+            &groups,
+            &candidates,
+            settings.prune,
+            focus.as_deref(),
+        )));
+        let reply_room = if self.config.model.provider == provider::claude::PROVIDER { 0 } else { settings.reserve_tokens };
+        let window = self.config.model.compaction_window(reply_room);
+        let curate_room = reply_room.min(8_192);
+        let est = provider::estimate::request_estimate(&self.config.model, &messages);
+        if (window > 0 && est > window.saturating_sub(curate_room))
+            || self.config.model.max_input_tokens.is_some_and(|limit| est > limit)
         {
             return;
         }
@@ -2314,6 +2424,8 @@ impl Agent {
         let model = self.config.model.clone();
         let provider_config = self.config.registry.provider_config(&model.provider).cloned();
         let session_id = self.session.id().to_string();
+        // Exact live thinking_level — empirically proven on google-ai-ultra/gemini-4-hydrogen:
+        // switching high->low busts 100% of prompt cache (0% vs 94.7% hit).
         let thinking_level = self.config.thinking_level.clone();
         let cwd = self.config.cwd.clone();
         let cancel = CancellationToken::new();
@@ -2332,8 +2444,6 @@ impl Agent {
                 credential: &credential,
                 session_id: Some(&session_id),
                 in_place: true,
-                // Always use stateless SSE on Codex so the foreground WS continuation slot is untouched
-                // while sharing the exact same `prompt_cache_key` (`session_id`).
                 transport: "sse",
                 thinking_level: &thinking_level,
                 session_file: None,
@@ -2345,16 +2455,7 @@ impl Agent {
                 max_output_tokens: Some(compaction::MAINTENANCE_MAX_OUTPUT_TOKENS),
                 readonly_cache_breakpoint: true,
             };
-            let response = if model.api == provider::agy::API {
-                provider::agy::curate(&req).await.unwrap_or_else(|err| {
-                    let mut out = provider::new_output(&model, provider::agy::API);
-                    out.stop_reason = StopReason::Error;
-                    out.error_message = Some(err);
-                    out
-                })
-            } else {
-                provider::stream(req, ev_tx).await
-            };
+            let response = provider::stream(req, ev_tx).await;
             let _ = tx.send(response);
         });
         let model_key = format!("{}/{}", self.config.model.provider, self.config.model.id);
@@ -2363,11 +2464,14 @@ impl Agent {
         self.prune.active = Some(BackgroundPrune {
             generation: self.prune.generation,
             model_key,
+            snapshot_tokens: context_tokens,
+            model_requested: forced,
+            groups,
             candidates,
             cancel,
             receiver: Some(rx),
-            task,
             finished: None,
+            _task: task,
         });
     }
 
@@ -2386,38 +2490,61 @@ impl Agent {
             return Ok(false);
         }
 
-        let (planned, source_label): (Vec<crate::prune::PlannedEdit>, &'static str) = match settings.prune.mode {
+        let (planned, source_label): (crate::prune::PlannedBatch, &'static str) = match settings.prune.mode {
             crate::config::CompactionPruneMode::Off => return Ok(false),
             crate::config::CompactionPruneMode::Auto => {
                 let projection = self.session.projection();
                 let candidates = crate::prune::eligible_candidates(&projection, settings.prune);
-                (crate::prune::plan_auto(&candidates, settings.prune), "auto")
+                (crate::prune::PlannedBatch { spans: Vec::new(), edits: crate::prune::plan_auto(&candidates, settings.prune) }, "auto")
             }
             crate::config::CompactionPruneMode::Curate => {
-                if !crate::prune::supports_background_curate(&self.config.model.api) {
+                if !crate::prune::supports_curate(&self.config.model.api) {
                     return Ok(false);
                 }
                 let model_key = format!("{}/{}", self.config.model.provider, self.config.model.id);
-                let matching = self
+                let matching_bg = self
                     .prune
                     .active
                     .as_ref()
                     .is_some_and(|job| job.generation == self.prune.generation && job.model_key == model_key);
-                if matching {
-                    // If the background job is still in flight, wait up to `wait_ms` (bounded,
-                    // cancellable) without spawning a duplicate request.
+                let bg_ready_now = matching_bg && self.prune.active.as_ref().is_some_and(|job| job.finished.is_some());
+                // Non-blocking path (`!allow_sync_curate`, e.g. between `prune.at` and `compactAt`):
+                // commit immediately ONLY if `curate-bg` is already done; never stall while it runs.
+                if !allow_sync_curate && matching_bg && !bg_ready_now {
+                    return Ok(false);
+                }
+                let (bg_snapshot_tokens, bg_model_requested) = if matching_bg {
+                    self.prune
+                        .active
+                        .as_ref()
+                        .map(|job| (job.snapshot_tokens, job.model_requested))
+                        .unwrap_or((0, false))
+                } else {
+                    (0, false)
+                };
+                let bg_batch: Option<crate::prune::PlannedBatch> = if matching_bg {
+                    // Blocking ceiling path (`allow_sync_curate`): wait up to `wait_ms` if still running.
                     let pending_rx = self.prune.active.as_mut().and_then(|job| job.receiver.take());
                     if let Some(mut rx) = pending_rx {
+                        (self.emit)(&Event::CompactionStart { reason: Reason::Threshold });
                         let wait = Duration::from_millis(settings.prune.wait_ms);
                         let waited = tokio::select! {
                             biased;
                             () = self.cancel.cancelled() => None,
                             res = tokio::time::timeout(wait, &mut rx) => res.ok().and_then(Result::ok),
                         };
+                        let aborted = self.cancel.is_cancelled();
+                        (self.emit)(&Event::CompactionEnd {
+                            reason: Reason::Threshold,
+                            result: None,
+                            aborted,
+                            will_retry: false,
+                            error_message: None,
+                        });
                         if let Some(response) = waited {
                             let max_note = settings.prune.max_note_chars;
                             let parsed = if let Some(active) = self.prune.active.as_ref() {
-                                Self::parse_curate_assistant(&response, &active.candidates, max_note)
+                                Self::parse_curate_assistant(&response, &active.groups, &active.candidates, max_note)
                             } else {
                                 Err("no active curation".into())
                             };
@@ -2427,27 +2554,55 @@ impl Agent {
                                 active.finished = Some(parsed);
                             }
                         } else {
-                            // Timed out or cancelled: keep `rx` on the retired job so usage still logs if it finishes.
                             if let Some(mut active) = self.prune.active.take() {
                                 active.receiver = Some(rx);
                                 self.prune.retired.push(active);
                             }
+                            if aborted {
+                                self.record_prune_diag("aborted", "curate-bg", threshold, reported_tokens.unwrap_or(0), reported_tokens.unwrap_or(0), 0, 0)?;
+                                return Ok(false);
+                            }
                         }
                     }
-                    let taken = self.prune.active.take().and_then(|mut job| job.finished.take());
-                    match taken {
-                        Some(Ok(edits)) => (edits, "curate-bg"),
-                        _ => (Vec::new(), "curate-bg"),
+                    self.prune.active.take().and_then(|mut job| job.finished.take()).and_then(Result::ok)
+                } else {
+                    None
+                };
+                // Stale-tail freshness guard: for automatic threshold `curate-bg`, if large turns
+                // landed mid-flight (`current - snapshot > 15%`), discard the stale draft rather
+                // than busting cache with a giant unpruned overhang. For explicit model-triggered
+                // `context(action="compact")` forks, keeping newly appended foreground work intact
+                // while swapping in the condensed prefix is the entire point — always keep it!
+                let current_tokens_now = reported_tokens.unwrap_or_else(|| {
+                    let projection = self.session.projection();
+                    let branch = self.session.path_to_leaf();
+                    compaction::estimate_projected_context_tokens(&projection, &branch).tokens
+                });
+                let fresh_bg = if let Some(batch) = bg_batch {
+                    if bg_model_requested {
+                        Some(batch)
+                    } else {
+                        let drift = current_tokens_now.saturating_sub(bg_snapshot_tokens);
+                        let max_drift = ((threshold as f64) * BG_CURATE_MAX_DRIFT_SHARE) as u64;
+                        (drift <= max_drift).then_some(batch)
                     }
+                } else {
+                    None
+                };
+                if let Some(batch) = fresh_bg {
+                    let label = if bg_model_requested { "model-compact-bg" } else { "curate-bg" };
+                    (batch, label)
                 } else if allow_sync_curate {
                     let projection = self.session.projection();
+                    let groups = crate::prune::eligible_turn_groups(&projection, settings.prune);
                     let candidates = crate::prune::eligible_candidates(&projection, settings.prune);
                     let tc_tokens = crate::prune::eligible_toolcall_tokens(&projection, settings.prune);
-                    if candidates.is_empty() {
+                    let has_curate_work = groups.len() >= crate::prune::MIN_CONDENSE_GROUPS || !candidates.is_empty();
+                    if !has_curate_work {
                         if self.config.model.api == provider::agy::API {
-                            (Vec::new(), "verbatim-rotate")
+                            (crate::prune::PlannedBatch::default(), "verbatim-rotate")
                         } else if tc_tokens > 0 {
-                            (Vec::new(), "toolcall-trim")
+                            (crate::prune::PlannedBatch::default(), "toolcall-trim")
                         } else {
                             drop(projection);
                             self.record_prune_diag("skipped-no-candidates", "curate-sync", threshold, reported_tokens.unwrap_or(0), reported_tokens.unwrap_or(0), 0, 0)?;
@@ -2458,15 +2613,22 @@ impl Agent {
                         drop(projection);
                         self.clear_edited_usage(&mut context_messages);
                         let mut messages = crate::message::to_model_messages(&context_messages, self.session.header().notice_token.as_deref());
-                        messages.push(crate::message::Message::User(crate::prune::curate_prompt(&candidates, settings.prune)));
+                        messages.push(crate::message::Message::User(crate::prune::curate_prompt(&groups, &candidates, settings.prune)));
                         let reply_room = if self.config.model.provider == provider::claude::PROVIDER { 0 } else { settings.reserve_tokens };
                         let window = self.config.model.compaction_window(reply_room);
+                        // Reserve 8k headroom (4k for `provider::estimate`'s safety margin + 4k
+                        // for the curator's compact JSON plan) rather than the full 16k reply room.
+                        let curate_room = reply_room.min(8_192);
                         let est = provider::estimate::request_estimate(&self.config.model, &messages);
-                        if (window > 0 && est > window.saturating_sub(reply_room))
+                        if (window > 0 && est > window.saturating_sub(curate_room))
                             || self.config.model.max_input_tokens.is_some_and(|limit| est > limit)
                         {
-                            return Ok(false);
-                        }
+                            if tc_tokens > 0 {
+                                (crate::prune::PlannedBatch::default(), "toolcall-trim")
+                            } else {
+                                return Ok(false);
+                            }
+                        } else {
                         let Ok(credential) = auth::credential_for(
                             &self.config.model.provider,
                             self.config.registry.provider_config(&self.config.model.provider),
@@ -2479,6 +2641,9 @@ impl Agent {
                         let session_info = self.request_session();
                         let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
                         let base_req = Self::request(&self.config, &session_info, &messages, &credential, self.cancel.child_token(), self.ownership.clone());
+                        // Keep the session's exact live `thinking_level` on all providers:
+                        // empirically verified on google-ai-ultra/gemini-4-hydrogen that switching
+                        // high -> low busts 100% of prompt cache (0% vs 94.7% hit).
                         let req = Request {
                             in_place: true,
                             transport: "sse",
@@ -2486,6 +2651,7 @@ impl Agent {
                             readonly_cache_breakpoint: true,
                             ..base_req
                         };
+                        (self.emit)(&Event::CompactionStart { reason: Reason::Threshold });
                         let response = if self.config.model.api == provider::agy::API {
                             let inbox = self.handle.clone();
                             let curate_cancel = req.cancel.clone();
@@ -2511,23 +2677,30 @@ impl Agent {
                         } else {
                             provider::stream(req, ev_tx).await
                         };
-                        let parsed = Self::parse_curate_assistant(&response, &candidates, settings.prune.max_note_chars);
+                        let aborted = self.cancel.is_cancelled() || response.stop_reason == StopReason::Aborted;
+                        (self.emit)(&Event::CompactionEnd {
+                            reason: Reason::Threshold,
+                            result: None,
+                            aborted,
+                            will_retry: false,
+                            error_message: None,
+                        });
+                        let parsed = Self::parse_curate_assistant(&response, &groups, &candidates, settings.prune.max_note_chars);
                         self.record_prune_usage(&response, parsed.as_ref().err().cloned())?;
+                        if aborted {
+                            self.record_prune_diag("aborted", "curate-sync", threshold, reported_tokens.unwrap_or(0), reported_tokens.unwrap_or(0), 0, 0)?;
+                            return Ok(false);
+                        }
                         match parsed {
-                            Ok(edits) => (edits, "curate-sync"),
-                            Err(_) => (Vec::new(), "curate-sync"),
+                            Ok(batch) => (batch, "curate-sync"),
+                            Err(_) => (crate::prune::PlannedBatch::default(), "curate-sync"),
+                        }
                         }
                     }
                 } else {
-                    // Pre-send guard (`allow_sync_curate = false`): if no background curate draft
-                    // is ready, still allow deterministic bulky ToolCall trimming before Tier 2.
-                    let projection = self.session.projection();
-                    let tc_tokens = crate::prune::eligible_toolcall_tokens(&projection, settings.prune);
-                    if tc_tokens > 0 {
-                        (Vec::new(), "toolcall-trim")
-                    } else {
-                        return Ok(false);
-                    }
+                    // Non-blocking `prune.at` path: no fresh `curate-bg` draft ready yet — return
+                    // immediately so the user's turn never stalls (background curate runs instead).
+                    return Ok(false);
                 }
             }
         };
@@ -2543,28 +2716,40 @@ impl Agent {
             self.record_prune_diag("skipped-empty-plan", source_label, threshold, reported_tokens.unwrap_or(0), reported_tokens.unwrap_or(0), elig_res_tokens, elig_tc_tokens)?;
             return Ok(false);
         }
+        let preview_threshold = if source_label == "model-compact-bg" {
+            let live_est = reported_tokens.unwrap_or_else(|| {
+                let projection = self.session.projection();
+                let branch = self.session.path_to_leaf();
+                compaction::estimate_projected_context_tokens(&projection, &branch).tokens
+            });
+            threshold.max(live_est)
+        } else {
+            threshold
+        };
         let preview = {
             let projection = self.session.projection();
             let branch = self.session.path_to_leaf();
-            crate::prune::validate_and_preview(&projection, &branch, &planned, settings.prune, threshold, reported_tokens, rotates_fresh)
+            crate::prune::validate_and_preview(&projection, &branch, &planned, settings.prune, preview_threshold, reported_tokens, rotates_fresh)
         };
         match preview {
             crate::prune::PreviewOutcome::Commit(commit) => {
+                let mut bases = self.session.next_bases(commit.edits.len() + 1).into_iter();
+                let mut batch: Vec<SessionEntry> = Vec::with_capacity(commit.edits.len() + 1);
                 for (target_id, replacement) in commit.edits {
-                    let entry = SessionEntry::ContextEdit {
-                        base: self.session.next_base(),
+                    batch.push(SessionEntry::ContextEdit {
+                        base: bases.next().expect("allocated base"),
                         target_id,
-                        replacement: Some(replacement),
-                    };
-                    self.session.append(entry.clone()).map_err(|error| format!("Could not write context prune: {error}"))?;
-                    (self.emit)(&Event::EntryAppended { entry });
+                        replacement,
+                    });
                 }
-                let record = SessionEntry::Custom {
-                    base: self.session.next_base(),
+                batch.push(SessionEntry::Custom {
+                    base: bases.next().expect("allocated base"),
                     custom_type: crate::prune::RECORD_TYPE.into(),
                     data: Some(json!({
                         "source": source_label,
                         "threshold": threshold,
+                        "condensedSpans": commit.condensed_spans,
+                        "condensedSteps": commit.condensed_steps,
                         "dropped": commit.dropped,
                         "noted": commit.noted,
                         "toolCallsTrimmed": commit.tool_calls_trimmed,
@@ -2572,9 +2757,11 @@ impl Agent {
                         "tokensAfter": commit.after_tokens,
                         "items": commit.items,
                     })),
-                };
-                self.session.append(record.clone()).map_err(|error| format!("Could not write prune record: {error}"))?;
-                (self.emit)(&Event::EntryAppended { entry: record });
+                });
+                self.session.append_batch(batch.clone()).map_err(|error| format!("Could not write context prune batch: {error}"))?;
+                for entry in batch {
+                    (self.emit)(&Event::EntryAppended { entry });
+                }
                 if self.config.model.api == provider::agy::API {
                     provider::agy::invalidate_after_prune(&self.session).await?;
                 }
@@ -2798,17 +2985,21 @@ impl Agent {
             })
             .map(|entry| entry.source.id().to_string())
             .collect();
-        let mut appended = false;
-        for edit in edits {
-            if !valid_targets.contains(&edit.target_id) {
-                continue;
+        let kept: Vec<_> = edits.into_iter().filter(|edit| valid_targets.contains(&edit.target_id)).collect();
+        if !kept.is_empty() {
+            let mut bases = self.session.next_bases(kept.len()).into_iter();
+            let batch: Vec<SessionEntry> = kept
+                .into_iter()
+                .map(|edit| SessionEntry::ContextEdit {
+                    base: bases.next().expect("allocated base"),
+                    target_id: edit.target_id,
+                    replacement: edit.replacement,
+                })
+                .collect();
+            self.session.append_batch(batch.clone()).map_err(|error| format!("Could not write context edits: {error}"))?;
+            for entry in batch {
+                (self.emit)(&Event::EntryAppended { entry });
             }
-            let entry = SessionEntry::ContextEdit { base: self.session.next_base(), target_id: edit.target_id, replacement: edit.replacement };
-            self.session.append(entry.clone()).map_err(|error| format!("Could not write the session: {error}"))?;
-            (self.emit)(&Event::EntryAppended { entry });
-            appended = true;
-        }
-        if appended {
             self.reset_prune();
         }
         Ok(())
@@ -2817,9 +3008,13 @@ impl Agent {
     fn compact_threshold(&self) -> u64 {
         let context_window = self.config.model.compaction_window(self.config.compaction.reserve_tokens);
         let by_window = context_window.saturating_sub(self.config.compaction.reserve_tokens);
-        let effective_at = self.config.compaction.compact_at.or_else(|| {
-            (self.config.model.api == provider::agy::API).then_some(provider::agy::DEFAULT_COMPACT_AT)
-        });
+        let is_agy = self.config.model.api == provider::agy::API;
+        let effective_at = self
+            .config
+            .compaction
+            .compact_at
+            .map(|at| if is_agy { at.min(provider::agy::MAX_SAFE_COMPACT_AT) } else { at })
+            .or_else(|| is_agy.then_some(provider::agy::DEFAULT_COMPACT_AT));
         match effective_at {
             Some(at) if by_window > 0 => at.min(by_window),
             Some(at) => at,
